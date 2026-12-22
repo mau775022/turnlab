@@ -1,0 +1,11 @@
+﻿import { chromium } from "playwright";
+const b = await chromium.launch();
+const p = await (await b.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
+p.on("pageerror", (e) => console.log("PAGEERROR", String(e.stack || e).slice(0, 600)));
+p.on("console", (m) => { if (m.type() === "error" || m.type() === "warning") console.log("CONSOLE", m.type(), m.text().slice(0, 300)); });
+await p.goto("http://localhost:8787/#/sessions", { waitUntil: "domcontentloaded" });
+await p.waitForTimeout(2500);
+console.log("h1:", await p.locator("h1").innerText().catch(() => "n/a"));
+console.log("text:", (await p.locator("body").innerText()).replace(/\s+/g, " ").slice(0, 700));
+await p.screenshot({ path: "C:/Users/USUARIO/AppData/Local/Temp/opencode/turnlab-shots2/probe-sessions.png" });
+await b.close();
