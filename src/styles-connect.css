@@ -679,6 +679,14 @@
 .invite-text b { font-size: 13px; color: var(--text-1); }
 .invite-text p { margin: 0; font-size: 12px; line-height: 1.45; color: var(--text-2); }
 .invite-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.camera-preview.adjustable { cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
+.camera-preview.adjustable:active { cursor: grabbing; }
+.camera-frame-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--bg-2); border: 1px solid var(--line); }
+.camera-frame-tools.locked { opacity: .72; }
+.camera-frame-size { display: flex; align-items: center; gap: 10px; flex: 1 1 200px; min-width: 0; }
+.camera-frame-size > span { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--text-1); white-space: nowrap; }
+.camera-frame-size input[type="range"] { flex: 1 1 auto; min-width: 90px; accent-color: var(--accent); }
+.camera-frame-tools small { flex: 1 1 100%; font-size: 11px; color: var(--text-3); line-height: 1.45; }
 @media (max-width: 600px) {
   .camera-actions { align-items: flex-start; flex-direction: column; }
   .camera-status { flex-basis: auto; }

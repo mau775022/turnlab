@@ -2,9 +2,13 @@ import { describe, expect, it } from "vitest";
 import { applyAlgToSolved, FACE_INDEX, FACE_RGB, type CubeState } from "../src/lib/cubeState";
 import { tokenizeAlg } from "../src/lib/notation";
 import {
+  DEFAULT_LIVE_GUIDE,
+  LIVE_GUIDE_SCALE_MAX,
+  LIVE_GUIDE_SCALE_MIN,
   VisionTracker,
   calibratePalette,
   calibrationQuality,
+  clampLiveGuide,
   classifyFaceSamples,
   defaultCalibration,
   liveCameraCalibration,
@@ -39,6 +43,52 @@ describe("live camera calibration", () => {
 
   it("keeps the default calibration for the video lab", () => {
     expect(defaultCalibration(N).map((f) => f.face)).toEqual(["U", "F", "R"]);
+  });
+});
+
+describe("live guide framing", () => {
+  const quadPoints = (faces: CalibrationFace[]) =>
+    faces.flatMap((f) => (f.quad as [number, number][]).map(([x, y]) => ({ face: f.face, x, y })));
+
+  it("matches the default calibration when no adjustment is given", () => {
+    expect(liveCameraCalibration(1, 0, 0)).toEqual(FACES);
+    expect(clampLiveGuide(null)).toEqual(DEFAULT_LIVE_GUIDE);
+    expect(clampLiveGuide({ scale: Number.NaN, dx: Number.NaN, dy: undefined })).toEqual(DEFAULT_LIVE_GUIDE);
+  });
+
+  it("clamps scale and offsets so the guide never leaves the frame", () => {
+    expect(clampLiveGuide({ scale: 9, dx: 5, dy: -5 })).toEqual({ scale: LIVE_GUIDE_SCALE_MAX, dx: 0.116, dy: -0.008 });
+    expect(clampLiveGuide({ scale: 0.01, dx: -5, dy: 5 })).toEqual({ scale: LIVE_GUIDE_SCALE_MIN, dx: -0.34, dy: 0.265 });
+
+    for (const guide of [
+      { scale: 9, dx: 5, dy: -5 },
+      { scale: 0.01, dx: -5, dy: 5 },
+      { scale: 0.8, dx: 0.05, dy: -0.04 },
+      { scale: 1.2, dx: -0.03, dy: 0.08 },
+    ]) {
+      const clamped = clampLiveGuide(guide);
+      const points = quadPoints(liveCameraCalibration(clamped.scale, clamped.dx, clamped.dy));
+      expect(points.length).toBe(12);
+      for (const p of points) {
+        expect(p.x).toBeGreaterThanOrEqual(-1e-9);
+        expect(p.x).toBeLessThanOrEqual(1 + 1e-9);
+        expect(p.y).toBeGreaterThanOrEqual(-1e-9);
+        expect(p.y).toBeLessThanOrEqual(1 + 1e-9);
+      }
+    }
+  });
+
+  it("moves and resizes all three faces around the same centre", () => {
+    const moved = liveCameraCalibration(0.5, 0.06, -0.03);
+    const base = quadPoints(FACES);
+    const next = quadPoints(moved);
+    for (let i = 0; i < base.length; i++) {
+      expect(next[i].x).toBeCloseTo(0.5 + (base[i].x - 0.5) * 0.5 + 0.06, 6);
+      expect(next[i].y).toBeCloseTo(0.56 + (base[i].y - 0.56) * 0.5 - 0.03, 6);
+    }
+    // The three faces still meet at the moved near top corner.
+    const corner = moved.map((f) => f.quad as [number, number][]).filter((q) => q.some(([x, y]) => Math.abs(x - 0.56) < 1e-6 && Math.abs(y - 0.5) < 1e-6));
+    expect(corner.length).toBe(3);
   });
 });
 

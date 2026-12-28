@@ -35,13 +35,15 @@ El proyecto se despliega como sitio estático de Vite (`npm run build` → `dist
 
 1. **Laptop:** abre TurnLab desplegado, entra en **Conectar → Puente ordenador ↔ móvil**, elige **Soy la fuente**, escribe un código de sala (o genera uno) y pulsa **Conectar ordenador**.
 2. **Invitar al móvil:** al conectar como fuente aparece un **código QR** y los botones **Enlace cámara** / **Enlace espectador**. Escanea el QR con el móvil (o comparte el enlace); el móvil entra directamente en la sala con el rol correcto.
-3. **Móvil:** pulsa **Activar cámara** y acepta el permiso. Verás la vista previa con la guía de las caras U/F/R y el indicador de si el ordenador está viendo la cámara.
-4. **Laptop:** ve a **Solve** y pulsa Start (Espacio). El scramble viaja automáticamente al móvil; el móvil calibra los colores y empieza a analizar el cubo.
-5. Cada giro detectado se envía a la laptop y aparece en tiempo real en el **timer**, el **cubo 3D**, el **net 2D**, la tarjeta de **Cámara móvil** con vista previa y el **registro de movimientos**. Al completar el cubo, el timer se detiene solo, como con un smart cube.
-6. Los espectadores que entren con el enlace o el código de sala ven el timer, el cubo y los giros en directo.
+3. **Móvil:** espera a que el botón **Activar cámara** se habilite (la sala tarda un par de segundos en conectar) y pulsa; acepta el permiso. Verás la vista previa con la guía de las caras U/F/R y el indicador de si el ordenador está viendo la cámara.
+4. **Encajar el recuadro:** con la cámara activa, **arrastra sobre la imagen** para mover la guía de tres caras y usa el deslizador **Recuadro del cubo** para cambiar su tamaño hasta que encaje con el cubo real (U arriba, F a la izquierda, R a la derecha). El ajuste se guarda en ese móvil. Se puede ajustar mientras la cámara está lista o calibrando; una vez que está detectando giros queda bloqueado (pulsa **Reiniciar seguimiento** para volver a ajustarlo).
+5. **Laptop:** ve a **Solve** y pulsa Start (Espacio). El scramble viaja automáticamente al móvil; el móvil calibra los colores y empieza a analizar el cubo.
+6. Cada giro detectado se envía a la laptop y aparece en tiempo real en el **timer**, el **cubo 3D**, el **net 2D**, la tarjeta de **Cámara móvil** con vista previa y el **registro de movimientos**. Al completar el cubo, el timer se detiene solo, como con un smart cube.
+7. Los espectadores que entren con el enlace o el código de sala ven el timer, el cubo y los giros en directo.
+8. Si la red se corta un momento (WiFi/datos móviles), la cámara del móvil sigue activa y la sala se reconecta sola; el estado del sensor se vuelve a anunciar a la laptop.
 
 ### Consejos y límites de la visión
-- Detección visual **experimental para 3×3**, con las caras **U (superior), F (frontal) y R (derecha)** visibles y el cubo centrado en el recuadro de la guía.
+- Detección visual **experimental para 3×3**, con las caras **U (superior), F (frontal) y R (derecha)** visibles y el cubo encajado dentro del recuadro de la guía (arrástralo y redimensiónalo hasta que coincida).
 - Buena iluminación, sin tapar pegatinas con los dedos y sin mover la cámara durante el solve.
 - Si el seguimiento se pierde o la calibración no reconoce el scramble, recoloca el cubo mezclado y pulsa **Reiniciar seguimiento** en el móvil. **Recalibrar colores** vuelve a calibrar con el estado actual del cubo.
 - Para el analizador de vídeos (2×2, 3×3 y 3×3 OH) sigue disponible la calibración manual con regiones ajustables en **Video Lab**.

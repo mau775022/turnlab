@@ -1,15 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Camera, CameraOff, CircleAlert, RefreshCw, RotateCcw, ScanLine, Wifi } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { Camera, CameraOff, CircleAlert, Move, RefreshCw, RotateCcw, ScanLine, Wifi } from "lucide-react";
 import { applyAlgToSolved, type CubeState } from "../lib/cubeState";
 import { tokenizeAlg } from "../lib/notation";
 import {
+  DEFAULT_LIVE_GUIDE,
+  LIVE_GUIDE_SCALE_MAX,
+  LIVE_GUIDE_SCALE_MIN,
   VisionTracker,
   bilinear,
   calibratePalette,
   calibrationQuality,
+  clampLiveGuide,
   classifyFaceSamples,
   liveCameraCalibration,
   sampleCalibrationRGB,
+  type LiveGuide,
   type Quad,
   type RGB,
 } from "../lib/vision";
@@ -20,6 +25,30 @@ import type { MoveToken } from "../../shared/types";
 const TRACK_N = 3;
 const SAMPLE_INTERVAL_MS = 110;
 const FRAME_INTERVAL_MS = 1000;
+const GUIDE_KEY = "turnlab.cameraGuide.v1";
+const GUIDE_RESTART_DELAY_MS = 350;
+
+function loadGuide(): LiveGuide {
+  try {
+    const raw = localStorage.getItem(GUIDE_KEY);
+    if (!raw) return DEFAULT_LIVE_GUIDE;
+    return clampLiveGuide(JSON.parse(raw) as Partial<LiveGuide>);
+  } catch {
+    return DEFAULT_LIVE_GUIDE;
+  }
+}
+
+function saveGuide(guide: LiveGuide) {
+  try {
+    localStorage.setItem(GUIDE_KEY, JSON.stringify(guide));
+  } catch {
+    /* storage may be blocked */
+  }
+}
+
+function facesForGuide(guide: LiveGuide) {
+  return liveCameraCalibration(guide.scale, guide.dx, guide.dy);
+}
 
 function cameraErrorMessage(err: unknown): string {
   if (err instanceof DOMException) {
@@ -40,8 +69,8 @@ function cameraErrorMessage(err: unknown): string {
 }
 
 /** SVG overlay matching the three sampled face quads (U, F, R). */
-function CameraGuide({ aspect, faded }: { aspect: number; faded: boolean }) {
-  const faces = useMemo(() => liveCameraCalibration(), []);
+function CameraGuide({ aspect, guide, faded }: { aspect: number; guide: LiveGuide; faded: boolean }) {
+  const faces = useMemo(() => facesForGuide(guide), [guide]);
   const h = 100 / aspect;
   const grid = useMemo(() => {
     const lines: { x1: number; y1: number; x2: number; y2: number }[] = [];
@@ -104,11 +133,21 @@ export function MobileCamera({ room }: { room: RoomApi }) {
   syncRef.current = room.cameraStart;
 
   const [active, setActive] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
   const [phase, setPhase] = useState<CameraPeerState>("idle");
-  const [status, setStatus] = useState("Conecta este móvil a la sala como Cámara y pulsa «Activar cámara».");
+  const [status, setStatus] = useState("Conectando con la sala…");
   const [error, setError] = useState("");
   const [moves, setMoves] = useState<MoveToken[]>([]);
   const [aspect, setAspect] = useState(16 / 9);
+  const [guide, setGuide] = useState<LiveGuide>(loadGuide);
+  const [guideEpoch, setGuideEpoch] = useState(0);
+  const guideRef = useRef(guide);
+  guideRef.current = guide;
+  const guideRestartRef = useRef(false);
+  const guideTimerRef = useRef(0);
+  const statusTextRef = useRef("Cámara lista. Pulsa «Activar cámara» para empezar.");
+  const dragRef = useRef<{ id: number; x: number; y: number; base: LiveGuide } | null>(null);
 
   const applyStatus = useCallback(
     (state: CameraPeerState, text: string, extra?: { calibrated?: boolean; moves?: number; lastMove?: string | null; message?: string }) => {
@@ -116,6 +155,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       if (extra?.moves !== undefined) movesCountRef.current = extra.moves;
       if (extra && "lastMove" in extra) lastMoveRef.current = extra.lastMove || undefined;
       phaseRef.current = state;
+      statusTextRef.current = text;
       setPhase(state);
       setStatus(text);
       const payload: CameraPeerStatus = {
@@ -133,9 +173,32 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     [room.publishCameraStatus, room.deviceName],
   );
 
+  /*
+   * Guide framing: the user drags / resizes the overlay so it sits on the cube. When the
+   * camera is active on a solve that is still calibrating, the tracker restarts shortly
+   * after the last adjustment so the new quads are sampled; mid-tracking it is locked.
+   */
+  const commitGuide = useCallback((next: LiveGuide) => {
+    const clamped = clampLiveGuide(next);
+    guideRef.current = clamped;
+    setGuide(clamped);
+    saveGuide(clamped);
+    window.clearTimeout(guideTimerRef.current);
+    guideTimerRef.current = window.setTimeout(() => {
+      if (!activeRef.current || !syncRef.current) return;
+      const current = phaseRef.current;
+      if (current !== "calibrating" && current !== "idle") return;
+      guideRestartRef.current = true;
+      setGuideEpoch((e) => e + 1);
+    }, GUIDE_RESTART_DELAY_MS);
+  }, []);
+
   const stop = useCallback(
     (nextText = "Cámara detenida. Pulsa «Activar cámara» para reanudar.") => {
       cancelAnimationFrame(rafRef.current);
+      window.clearTimeout(guideTimerRef.current);
+      guideRestartRef.current = false;
+      dragRef.current = null;
       streamRef.current?.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
       trackerRef.current = null;
@@ -150,19 +213,36 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     [applyStatus, room.role, room.status],
   );
 
-  /* Announce camera presence / clean up on unmount or room change. */
+  /*
+   * Announce camera presence whenever the room opens. A transient transport drop and
+   * reconnect must NOT stop an active camera: the stream keeps running and only its
+   * status is re-published so the computer knows the phone is still sensing.
+   */
   useEffect(() => {
-    mountedRef.current = true;
-    if (room.role === "camera" && room.status === "open" && !activeRef.current) {
+    if (room.role !== "camera" || room.status !== "open") return;
+    if (activeRef.current) {
+      applyStatus(phaseRef.current, statusTextRef.current, {});
+    } else {
       applyStatus("idle", "Cámara lista. Pulsa «Activar cámara» para empezar.", { calibrated: false });
     }
+  }, [room.role, room.status, applyStatus]);
+
+  /* Stop the camera only when the component unmounts or the room role changes. */
+  useEffect(() => {
+    mountedRef.current = true;
     return () => {
       cancelAnimationFrame(rafRef.current);
+      window.clearTimeout(guideTimerRef.current);
+      guideRestartRef.current = false;
+      dragRef.current = null;
       streamRef.current?.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
+      trackerRef.current = null;
+      paletteRef.current = null;
+      expectedRef.current = null;
       activeRef.current = false;
       calibratedRef.current = false;
-      if (room.role === "camera") {
+      if (mountedRef.current && room.role === "camera") {
         room.publishCameraStatus({
           state: "off",
           active: false,
@@ -174,7 +254,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [room.role, room.status]);
+  }, [room.role]);
 
   useEffect(() => {
     return () => {
@@ -184,8 +264,13 @@ export function MobileCamera({ room }: { room: RoomApi }) {
 
   const start = async () => {
     setError("");
-    if (room.role !== "camera" || room.status !== "open") {
+    if (startingRef.current) return;
+    if (room.role !== "camera") {
       setError("Primero conecta este teléfono a la sala usando el modo Cámara.");
+      return;
+    }
+    if (room.status !== "open") {
+      setError("La sala todavía se está conectando. Espera unos segundos y vuelve a pulsar «Activar cámara».");
       return;
     }
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
@@ -194,6 +279,8 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       applyStatus("unsupported", msg, { message: msg });
       return;
     }
+    startingRef.current = true;
+    setStarting(true);
     try {
       stop();
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -237,13 +324,16 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       stop();
       setError(msg);
       applyStatus("unsupported", msg, { message: msg });
+    } finally {
+      startingRef.current = false;
+      if (mountedRef.current) setStarting(false);
     }
   };
 
   const restartTracking = () => {
     const sync = syncRef.current;
     if (!sync || !activeRef.current) return;
-    const faces = liveCameraCalibration();
+    const faces = facesForGuide(guideRef.current);
     trackerRef.current = new VisionTracker(TRACK_N, faces.map((f) => f.face), sync.scramble);
     paletteRef.current = null;
     expectedRef.current = applyAlgToSolved(TRACK_N, tokenizeAlg(sync.scramble));
@@ -280,7 +370,9 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       setError("No se pudo iniciar el análisis de imagen.");
       return;
     }
-    const faces = liveCameraCalibration();
+    const guideChanged = guideRestartRef.current;
+    guideRestartRef.current = false;
+    const faces = facesForGuide(guideRef.current);
     const tracker = new VisionTracker(TRACK_N, faces.map((f) => f.face), sync.scramble);
     trackerRef.current = tracker;
     paletteRef.current = null;
@@ -292,11 +384,13 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     lastMoveRef.current = undefined;
     syncRef.current = sync;
     setMoves([]);
-    applyStatus("calibrating", "Solve iniciado en el ordenador. Coloca el cubo quieto dentro del recuadro (caras U, F y R visibles)…", {
-      calibrated: false,
-      moves: 0,
-      lastMove: null,
-    });
+    applyStatus(
+      "calibrating",
+      guideChanged
+        ? "Recuadro ajustado. Mantén el cubo quieto dentro del nuevo recuadro (caras U, F y R) para calibrar los colores."
+        : "Solve iniciado en el ordenador. Coloca el cubo quieto dentro del recuadro (caras U, F y R visibles)…",
+      { calibrated: false, moves: 0, lastMove: null },
+    );
 
     const tick = (now: number) => {
       if (!activeRef.current || !streamRef.current) return;
@@ -363,12 +457,12 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       paletteRef.current = null;
       expectedRef.current = null;
       calibratedRef.current = false;
-      if (activeRef.current && mountedRef.current && room.role === "camera" && room.status === "open") {
+      if (!guideRestartRef.current && activeRef.current && mountedRef.current && room.role === "camera" && room.status === "open") {
         applyStatus("idle", "Solve detenido en el ordenador. Listo para el siguiente: pulsa Start allí.", { calibrated: false });
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, room.cameraStart?.nonce]);
+  }, [active, room.cameraStart?.nonce, guideEpoch]);
 
   /* Lightweight live preview for the computer, independent from the solve tracking. */
   useEffect(() => {
@@ -398,8 +492,46 @@ export function MobileCamera({ room }: { room: RoomApi }) {
   }, [active, room.cameraWatch, room.publishCameraFrame]);
 
   const isSync = Boolean(room.cameraStart);
+  /* The guide can be moved while idle or calibrating; once colours are locked and moves
+     are being detected, changing the quads would invalidate the tracked state. */
+  const canAdjustGuide = active && (!isSync || phase === "calibrating");
   const phaseLabel =
     phase === "tracking" ? "En vivo" : phase === "calibrating" ? "Calibrando" : phase === "lost" ? "Perdido" : phase === "unsupported" ? "No disponible" : active ? "Cámara activa" : "Lista";
+
+  const onPreviewPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!canAdjustGuide) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    dragRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, base: guideRef.current };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      /* pointer capture is best-effort */
+    }
+  };
+
+  const onPreviewPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.id !== e.pointerId || !canAdjustGuide) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    commitGuide({
+      scale: drag.base.scale,
+      dx: drag.base.dx + (e.clientX - drag.x) / rect.width,
+      dy: drag.base.dy + (e.clientY - drag.y) / rect.height,
+    });
+  };
+
+  const onPreviewPointerEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.id !== e.pointerId) return;
+    dragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+  };
 
   return (
     <section className="card mobile-camera-card">
@@ -414,9 +546,16 @@ export function MobileCamera({ room }: { room: RoomApi }) {
         <span className={`conn-badge ${active ? (phase === "lost" || phase === "unsupported" ? "connecting" : "connected") : "idle"}`}>{phaseLabel}</span>
       </header>
       <div className="mobile-camera-body">
-        <div className="camera-preview" style={{ aspectRatio: String(aspect) }}>
+        <div
+          className={`camera-preview ${canAdjustGuide ? "adjustable" : ""}`}
+          style={{ aspectRatio: String(aspect) }}
+          onPointerDown={onPreviewPointerDown}
+          onPointerMove={onPreviewPointerMove}
+          onPointerUp={onPreviewPointerEnd}
+          onPointerCancel={onPreviewPointerEnd}
+        >
           <video ref={videoRef} muted playsInline />
-          {active && <CameraGuide aspect={aspect} faded={phase === "tracking" || phase === "lost"} />}
+          {active && <CameraGuide aspect={aspect} guide={guide} faded={phase === "tracking" || phase === "lost"} />}
           {!active && (
             <div className="camera-placeholder">
               <Camera size={28} />
@@ -430,6 +569,38 @@ export function MobileCamera({ room }: { room: RoomApi }) {
             </span>
           )}
         </div>
+        {active && (
+          <div className={`camera-frame-tools ${canAdjustGuide ? "" : "locked"}`}>
+            <label className="camera-frame-size">
+              <span>
+                <Move size={13} /> Recuadro del cubo
+              </span>
+              <input
+                type="range"
+                min={LIVE_GUIDE_SCALE_MIN}
+                max={LIVE_GUIDE_SCALE_MAX}
+                step={0.01}
+                value={guide.scale}
+                disabled={!canAdjustGuide}
+                aria-label="Tamaño del recuadro"
+                onChange={(e) => commitGuide({ ...guideRef.current, scale: Number(e.target.value) })}
+              />
+            </label>
+            <button
+              className="btn ghost camera-frame-reset"
+              onClick={() => commitGuide(DEFAULT_LIVE_GUIDE)}
+              disabled={!canAdjustGuide}
+              title="Volver al recuadro centrado por defecto"
+            >
+              <RotateCcw size={14} /> Centrar
+            </button>
+            <small>
+              {canAdjustGuide
+                ? "Arrastra sobre la imagen para encajar el recuadro en las caras U (arriba), F (izquierda) y R (derecha) del cubo; los giros se leerán dentro de él."
+                : "El recuadro queda fijo mientras se detectan giros. Pulsa «Reiniciar seguimiento» para poder ajustarlo."}
+            </small>
+          </div>
+        )}
         <div className="camera-actions">
           {active ? (
             <>
@@ -448,8 +619,20 @@ export function MobileCamera({ room }: { room: RoomApi }) {
               )}
             </>
           ) : (
-            <button className="btn primary" onClick={start}>
-              <Camera size={15} /> Activar cámara
+            <button
+              className="btn primary"
+              onClick={start}
+              disabled={room.status !== "open" || starting}
+              title={room.status !== "open" ? "Esperando la conexión con la sala…" : "Encender la cámara del móvil y empezar a analizar"}
+            >
+              <Camera size={15} />{" "}
+              {starting
+                ? "Activando cámara…"
+                : room.status === "connecting"
+                  ? "Conectando con la sala…"
+                  : room.status !== "open"
+                    ? "Sin conexión con la sala"
+                    : "Activar cámara"}
             </button>
           )}
           <span className="camera-status">{status}</span>
@@ -474,9 +657,10 @@ export function MobileCamera({ room }: { room: RoomApi }) {
           </small>
         </div>
         <p className="camera-note">
-          No hace falta escribir el scramble en el teléfono: viaja automáticamente al pulsar Start en el ordenador. Mantén el cubo centrado en el recuadro con las caras
-          superior (U), frontal (F) y derecha (R) visibles, con buena luz y sin tapar pegatinas con los dedos. Si el seguimiento se pierde, reorienta el cubo o pulsa
-          «Reiniciar seguimiento». La detección visual es experimental y puede necesitar correcciones.
+          No hace falta escribir el scramble en el teléfono: viaja automáticamente al pulsar Start en el ordenador. Antes de empezar, arrastra el recuadro (o cambia su tamaño)
+          hasta que las tres caras dibujadas encajen con las caras superior (U), frontal (F) y derecha (R) del cubo; el ajuste se guarda en este móvil. Mantén el cubo dentro
+          del recuadro, con buena luz y sin tapar pegatinas con los dedos. Si el seguimiento se pierde, reorienta el cubo o pulsa «Reiniciar seguimiento». La detección visual
+          es experimental y puede necesitar correcciones.
         </p>
         <canvas ref={canvasRef} hidden />
         <canvas ref={frameCanvasRef} hidden />

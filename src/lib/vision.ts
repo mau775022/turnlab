@@ -369,22 +369,81 @@ export function defaultCalibration(n: number): CalibrationFace[] {
  * U, F and R faces visible, meeting at the near top corner (0.50, 0.50).
  * Corner order is clockwise: top-left, top-right, bottom-right, bottom-left.
  */
-export function liveCameraCalibration(): CalibrationFace[] {
-  const T: [number, number] = [0.5, 0.1];
-  const L: [number, number] = [0.18, 0.31];
-  const R: [number, number] = [0.82, 0.31];
-  const C: [number, number] = [0.5, 0.5];
-  const LB: [number, number] = [0.18, 0.72];
-  const RB: [number, number] = [0.82, 0.72];
-  const CB: [number, number] = [0.5, 0.91];
-  return [
-    // U: viewed from above, back row at the top vertex, front row at the centre corner.
-    { face: "U", quad: [T, R, C, L] },
-    // F: left face, top-left corner is the far-left corner, top-right the centre corner.
-    { face: "F", quad: [L, C, CB, LB] },
-    // R: right face, top-left is the centre corner, top-right the far-right corner.
-    { face: "R", quad: [C, R, RB, CB] },
+const LIVE_ISO_QUADS: Quad[] = [
+  // U: viewed from above, back row at the top vertex, front row at the centre corner.
+  [
+    [0.5, 0.1],
+    [0.82, 0.31],
+    [0.5, 0.5],
+    [0.18, 0.31],
+  ],
+  // F: left face, top-left corner is the far-left corner, top-right the centre corner.
+  [
+    [0.18, 0.31],
+    [0.5, 0.5],
+    [0.5, 0.91],
+    [0.18, 0.72],
+  ],
+  // R: right face, top-left is the centre corner, top-right the far-right corner.
+  [
+    [0.5, 0.5],
+    [0.82, 0.31],
+    [0.82, 0.72],
+    [0.5, 0.91],
+  ],
+];
+const LIVE_FACES: Face[] = ["U", "F", "R"];
+const ISO_CENTER: [number, number] = [0.5, 0.56];
+/** Half extents of the default guide around ISO_CENTER (x: 0.18..0.82, y: 0.10..0.91). */
+const ISO_HALF_W = 0.32;
+const ISO_UP = 0.46;
+const ISO_DOWN = 0.35;
+
+export const LIVE_GUIDE_SCALE_MIN = 0.5;
+export const LIVE_GUIDE_SCALE_MAX = 1.2;
+
+/** Position and size of the on-screen guide, normalized to the camera frame. */
+export interface LiveGuide {
+  scale: number;
+  dx: number;
+  dy: number;
+}
+
+export const DEFAULT_LIVE_GUIDE: LiveGuide = { scale: 1, dx: 0, dy: 0 };
+
+/** Clamps a guide so every face quad stays inside the video frame. */
+export function clampLiveGuide(guide?: Partial<LiveGuide> | null): LiveGuide {
+  const rawScale = Number(guide?.scale);
+  const scale = Math.min(
+    LIVE_GUIDE_SCALE_MAX,
+    Math.max(LIVE_GUIDE_SCALE_MIN, Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1),
+  );
+  const maxDx = Math.max(0, 0.5 - ISO_HALF_W * scale);
+  const minDy = ISO_UP * scale - ISO_CENTER[1];
+  const maxDy = 1 - ISO_CENTER[1] - ISO_DOWN * scale;
+  const rawDx = Number(guide?.dx);
+  const rawDy = Number(guide?.dy);
+  const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+  const round = (v: number) => Math.round(v * 1000) / 1000;
+  const dx = round(clamp(Number.isFinite(rawDx) ? rawDx : 0, -maxDx, maxDx));
+  const dy = round(clamp(Number.isFinite(rawDy) ? rawDy : 0, minDy, maxDy));
+  return { scale: round(scale), dx, dy };
+}
+
+/**
+ * Builds the live-phone guide quads. `scale`, `dx` and `dy` move/resize the guide so the
+ * user can frame the cube on screen; all values are in normalized video coordinates.
+ */
+export function liveCameraCalibration(scale = 1, dx = 0, dy = 0): CalibrationFace[] {
+  const guide = clampLiveGuide({ scale, dx, dy });
+  const map = ([x, y]: [number, number]): [number, number] => [
+    ISO_CENTER[0] + (x - ISO_CENTER[0]) * guide.scale + guide.dx,
+    ISO_CENTER[1] + (y - ISO_CENTER[1]) * guide.scale + guide.dy,
   ];
+  return LIVE_FACES.map((face, i) => ({
+    face,
+    quad: LIVE_ISO_QUADS[i].map(map) as Quad,
+  }));
 }
 
 /** Maps a face cell (row, col) to its normalized position inside the video frame. */
