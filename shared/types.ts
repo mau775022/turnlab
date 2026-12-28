@@ -43,7 +43,7 @@ export interface Solve {
   /** Raw timer time in ms, before penalties. */
   timeMs: number;
   inspectionMs?: number;
-  source: "smartcube" | "serial" | "bridge" | "manual" | "video";
+  source: "smartcube" | "serial" | "bridge" | "manual" | "video" | "vision";
   penalty: Penalty;
   createdAt: number;
   notes?: string;

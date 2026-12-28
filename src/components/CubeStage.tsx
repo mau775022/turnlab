@@ -14,6 +14,7 @@ interface CubeStageProps {
   phase: "idle" | "inspection" | "running";
   autoRotate: boolean;
   connected: boolean;
+  cameraConnected?: boolean;
   deviceName?: string;
   hasScramble: boolean;
 }
@@ -26,6 +27,7 @@ export function CubeStage({
   phase,
   autoRotate,
   connected,
+  cameraConnected = false,
   deviceName,
   hasScramble,
 }: CubeStageProps) {
@@ -42,11 +44,13 @@ export function CubeStage({
       ? "Resolviendo"
       : phase === "inspection"
         ? "Inspección"
-        : connected
-          ? "Cubo conectado"
-          : hasScramble
-            ? "Listo"
-            : "Sin scramble";
+        : cameraConnected
+          ? "Cámara móvil conectada"
+          : connected
+            ? "Cubo conectado"
+            : hasScramble
+              ? "Listo"
+              : "Sin scramble";
 
   return (
     <div className="cube-viewport" style={{ "--event-accent": cfg.accent } as React.CSSProperties}>
@@ -60,6 +64,12 @@ export function CubeStage({
               <Net2D state={state} />
             </div>
           )}
+          {cameraConnected && state && (
+            <div className="camera-cube-corner">
+              <b>Estado del cubo · en vivo</b>
+              <Net2D state={state} />
+            </div>
+          )}
           <div className="viewport-badges">
             <span className="vp-badge">
               <Box size={13} /> {cfg.short} · {cfg.n}x{cfg.n}
@@ -69,9 +79,13 @@ export function CubeStage({
             </span>
           </div>
           <div className="viewport-actions">
-            {connected && (
-              <button className={`vp-chip ${showLive ? "on" : ""}`} onClick={() => setShowLive((v) => !v)} title={deviceName || "Dispositivo conectado"}>
-                <Radio size={13} /> {showLive ? "Ocultar sensor" : "Sensor"}
+            {(connected || cameraConnected) && (
+              <button
+                className={`vp-chip ${showLive ? "on" : ""}`}
+                onClick={() => setShowLive((v) => !v)}
+                title={cameraConnected ? "Cámara móvil conectada" : deviceName || "Dispositivo conectado"}
+              >
+                <Radio size={13} /> {showLive ? "Ocultar sensor" : cameraConnected ? "Cámara" : "Sensor"}
               </button>
             )}
             <button className="vp-chip" onClick={() => setShowNet((v) => !v)}>
@@ -82,14 +96,14 @@ export function CubeStage({
           {showLive && (
             <div className="sensor-overlay">
               <div className="sensor-title">
-                <Radio size={14} /> {deviceName || "Cubo inteligente"}
+                <Radio size={14} /> {cameraConnected ? "Cámara móvil · seguimiento visual" : deviceName || "Cubo inteligente"}
               </div>
               <div className="sensor-rings">
                 <span />
                 <span />
                 <span />
               </div>
-              <div className="sensor-sub">Transmitiendo giros en tiempo real</div>
+              <div className="sensor-sub">{cameraConnected ? "Los giros detectados se reflejan en este cubo 3D" : "Transmitiendo giros en tiempo real"}</div>
             </div>
           )}
           {!showNet && (

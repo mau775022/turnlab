@@ -8,7 +8,7 @@ import { parseMove, tokenizeAlg } from "../lib/notation";
 import { playBeep } from "./useSettings";
 
 export type TimerPhase = "idle" | "inspection" | "running";
-export type LocalSource = "smartcube" | "serial" | "manual";
+export type LocalSource = "smartcube" | "serial" | "manual" | "vision";
 
 export const INSPECTION_MS = 15_000;
 export const INSPECTION_PLUS2_MS = 17_000;

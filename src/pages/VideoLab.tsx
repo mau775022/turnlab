@@ -125,8 +125,7 @@ export function VideoLab({ videos, event, online, solves, onUpload, onUpdateVide
           </div>
           <h1 className="page-title">Video Lab</h1>
           <p className="page-sub">
-            Sube un MP4 de tu solve, marca el inicio y el final, y deja que la visión (beta) reconstruya tus giros. Para 2x2, 3x3 y 3x3 OH; en el resto de eventos
-            puedes guardar el tiempo y revisar el video.
+            Sube un MP4 de cualquiera de las 17 categorías WCA, marca el inicio y el final y revisa el intento. La reconstrucción visual automática está disponible experimentalmente para 2x2, 3x3 y 3x3 OH; las demás categorías incluyen revisión del video, edición de notación y guardado del solve.
           </p>
         </div>
       </header>

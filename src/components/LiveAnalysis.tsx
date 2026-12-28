@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { Activity, ArrowUpRight, Gauge, Hand, Pause, RotateCcw } from "lucide-react";
+import { Activity, ArrowUpRight, Camera, Gauge, Hand, Pause, RotateCcw } from "lucide-react";
 import type { MoveToken, Solve, SolveMeta } from "../../shared/types";
+import type { CameraPeerState } from "../lib/bridge";
 import type { EventConfig } from "../lib/events";
 import { formatMs, formatSolveTime } from "../lib/format";
 import { MoveStream, MoveTimeline, PhaseBreakdown } from "./Moves";
@@ -13,6 +14,26 @@ interface LiveAnalysisProps {
   liveMeta: SolveMeta;
   onPadMove: (move: string) => void;
   onOpenFinal?: () => void;
+  cameraConnected?: boolean;
+  cameraState?: CameraPeerState;
+  cameraLastMove?: string;
+}
+
+function cameraBannerLabel(state?: CameraPeerState): string {
+  switch (state) {
+    case "tracking":
+      return "Cámara móvil analizando en vivo";
+    case "calibrating":
+      return "Cámara móvil calibrando colores…";
+    case "lost":
+      return "Cámara móvil: seguimiento perdido";
+    case "idle":
+      return "Cámara móvil conectada · actívala en el móvil";
+    case "unsupported":
+      return "Cámara móvil no disponible";
+    default:
+      return "Cámara móvil conectada";
+  }
 }
 
 type PadMode = "none" | "prime" | "double";
@@ -25,6 +46,9 @@ export function LiveAnalysis({
   liveMeta,
   onPadMove,
   onOpenFinal,
+  cameraConnected = false,
+  cameraState,
+  cameraLastMove,
 }: LiveAnalysisProps) {
   const [padMode, setPadMode] = useState<PadMode>("none");
   const [padOpen, setPadOpen] = useState(false);
@@ -70,6 +94,18 @@ export function LiveAnalysis({
           <span className="panel-sub">{running ? `${meta.htm} movs · ${formatMs(totalMs)}` : cfg.phaseLabel}</span>
         )}
       </header>
+
+      {cameraConnected && (
+        <div className={`live-camera-banner ${cameraState === "tracking" ? "on" : cameraState === "lost" || cameraState === "unsupported" ? "warn" : ""}`}>
+          <span className="live-camera-icon">
+            <Camera size={14} />
+          </span>
+          <div>
+            <b>{cameraBannerLabel(cameraState)}</b>
+            <small>{cameraLastMove ? `Último giro detectado: ${cameraLastMove}` : "Los giros aparecerán aquí en cuanto la cámara los detecte."}</small>
+          </div>
+        </div>
+      )}
 
       <div className="metric-grid">
         <div className="metric">
@@ -149,10 +185,14 @@ export function LiveAnalysis({
           showTimes={false}
           emptyText={
             running
-              ? cfg.cubic
-                ? "Gira el cubo… tus movimientos se registrarán en tiempo real."
-                : "Pulsa los movimientos en el pad para registrarlos."
-              : "Conecta tu cubo o pulsa Start y empieza a resolver. Cada giro se analiza al instante."
+              ? cameraConnected
+                ? "La cámara móvil está analizando el cubo… los giros aparecerán aquí al detectarse."
+                : cfg.cubic
+                  ? "Gira el cubo… tus movimientos se registrarán en tiempo real."
+                  : "Pulsa los movimientos en el pad para registrarlos."
+              : cameraConnected
+                ? "Pulsa Start y gira el cubo frente a la cámara móvil: cada giro se registrará aquí en directo."
+                : "Conecta tu cubo o pulsa Start y empieza a resolver. Cada giro se analiza al instante."
           }
         />
       </section>

@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import QRCode from "qrcode";
 import {
   ArrowRight,
   BatteryCharging,
   Bluetooth,
   Cable,
+  Camera,
   Check,
   CircleHelp,
   Copy,
@@ -28,7 +30,9 @@ import {
 import type { ConnectionsApi } from "../hooks/useConnections";
 import type { RoomApi, RoomRole } from "../hooks/useRoom";
 import { getRoomCode } from "../lib/api";
+import { roomInviteLink } from "../lib/bridge";
 import type { ToastFn } from "../lib/ui";
+import { MobileCamera } from "../components/MobileCamera";
 
 interface ConnectPageProps {
   connections: ConnectionsApi;
@@ -58,11 +62,11 @@ export function ConnectPage({ connections, room, onGoSolve, toast }: ConnectPage
   const [role, setRole] = useState<RoomRole>(() => {
     try {
       const saved = localStorage.getItem(ROOM_ROLE_KEY);
-      if (saved === "viewer" || saved === "source") return saved;
+      if (saved === "viewer" || saved === "source" || saved === "camera") return saved;
     } catch {
       /* ignore */
     }
-    return "source";
+    return /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) ? "camera" : "source";
   });
   const [name, setName] = useState(room.deviceName);
 
@@ -77,6 +81,64 @@ export function ConnectPage({ connections, room, onGoSolve, toast }: ConnectPage
 
   const joined = room.status !== "idle" && room.role !== null;
   const roomOpen = room.status === "open";
+  const autoJoinRef = useRef(false);
+  const [qrData, setQrData] = useState("");
+
+  /* Deep link: ?room=CODE&role=camera#/connect joins automatically (used by the QR / invite link). */
+  useEffect(() => {
+    if (autoJoinRef.current) return;
+    autoJoinRef.current = true;
+    let params: URLSearchParams;
+    try {
+      params = new URLSearchParams(window.location.search);
+    } catch {
+      return;
+    }
+    const rawRoom = params.get("room");
+    if (!rawRoom) return;
+    const clean = rawRoom.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 12);
+    if (!clean) return;
+    const rawRole = params.get("role");
+    const nextRole: RoomRole = rawRole === "camera" || rawRole === "viewer" || rawRole === "source" ? rawRole : role;
+    setRoomInput(clean);
+    setRole(nextRole);
+    room.join(clean, nextRole, name.trim() || undefined);
+    toast(
+      "info",
+      `Conectando a la sala ${clean}…`,
+      nextRole === "camera" ? "Modo cámara: activa la cámara del móvil al conectar." : nextRole === "viewer" ? "Modo espectador." : "Modo fuente: tu timer se compartirá.",
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const inviteCameraLink = room.roomCode ? roomInviteLink(room.roomCode, "camera") : "";
+  useEffect(() => {
+    let alive = true;
+    if (!roomOpen || room.role !== "source" || !inviteCameraLink) {
+      setQrData("");
+      return;
+    }
+    QRCode.toDataURL(inviteCameraLink, { width: 200, margin: 1, color: { dark: "#0b0f14", light: "#ffffff" } })
+      .then((url) => {
+        if (alive) setQrData(url);
+      })
+      .catch(() => {
+        if (alive) setQrData("");
+      });
+    return () => {
+      alive = false;
+    };
+  }, [roomOpen, room.role, inviteCameraLink]);
+
+  const copyInvite = async (inviteRole: RoomRole) => {
+    const link = roomInviteLink(room.roomCode, inviteRole);
+    try {
+      await navigator.clipboard.writeText(link);
+      toast("success", "Enlace copiado", inviteRole === "camera" ? "Ábrelo en el móvil para usarlo como cámara." : "Ábrelo en otro dispositivo para ver la sala.");
+    } catch {
+      toast("error", "No se pudo copiar", link);
+    }
+  };
 
   /* ---------------- Web Serial state ---------------- */
   const [baud, setBaud] = useState(115200);
@@ -146,6 +208,8 @@ export function ConnectPage({ connections, room, onGoSolve, toast }: ConnectPage
           ))}
         </div>
       )}
+
+      {room.role === "camera" && <MobileCamera room={room} />}
 
       <div className="connect-grid">
         {/* ---------------- Bluetooth ---------------- */}
@@ -248,7 +312,7 @@ export function ConnectPage({ connections, room, onGoSolve, toast }: ConnectPage
               <p>Comparte el timer y el cubo 3D en tiempo real entre dispositivos con un código de sala.</p>
             </div>
             <span className={`conn-badge ${roomOpen ? "connected" : joined ? "connecting" : ""}`}>
-              {roomOpen ? (room.role === "source" ? "Emisor" : "Espectador") : joined ? "Conectando…" : "Inactivo"}
+              {roomOpen ? (room.role === "source" ? "Ordenador" : room.role === "camera" ? "Cámara" : "Espectador") : joined ? "Conectando…" : "Inactivo"}
             </span>
           </header>
 
@@ -292,20 +356,21 @@ export function ConnectPage({ connections, room, onGoSolve, toast }: ConnectPage
                     </span>
                   </button>
                   <button className={`role-option ${role === "viewer" ? "on" : ""}`} onClick={() => setRole("viewer")}>
-                    <span className="role-icon">
-                      <Smartphone size={18} />
-                    </span>
-                    <span>
-                      <b>Soy espectador</b>
-                      <small>Ve en directo el solve de la fuente (o del puente USB) y guárdalo en tu sesión.</small>
-                    </span>
+                    <span className="role-icon"><Smartphone size={18} /></span>
+                    <span><b>Soy espectador</b><small>Ve el solve de otro dispositivo.</small></span>
+                  </button>
+                  <button className={`role-option ${role === "camera" ? "on" : ""}`} onClick={() => setRole("camera")}>
+                    <span className="role-icon"><Camera size={18} /></span>
+                    <span><b>Soy cámara</b><small>Este móvil analiza el cubo y envía los giros al ordenador.</small></span>
                   </button>
                 </div>
                 <div className="conn-actions">
                   <button className="btn primary" onClick={joinRoom}>
-                    <Wifi size={16} /> {role === "source" ? "Compartir mi timer" : "Ver la sala en directo"}
+                    <Wifi size={16} /> {role === "source" ? "Conectar ordenador" : role === "camera" ? "Conectar cámara móvil" : "Ver la sala en directo"}
                   </button>
-                  <span className="conn-note">La sala viaja por el servidor de TurnLab (WebSocket). Ambos dispositivos deben poder abrirlo.</span>
+                  <span className="conn-note">
+                    La sala usa el WebSocket local si existe o, automáticamente, un relay seguro en la nube: funciona en Vercel y entre redes distintas.
+                  </span>
                 </div>
               </>
             ) : (
@@ -322,8 +387,10 @@ export function ConnectPage({ connections, room, onGoSolve, toast }: ConnectPage
                   <span>
                     {roomOpen
                       ? room.role === "source"
-                        ? "Transmitiendo: abre Solve y resuelve con normalidad."
-                        : "Recibiendo: abre Solve para ver el espejo en directo."
+                        ? "Ordenador conectado. Abre Solve y resuelve con normalidad."
+                        : room.role === "camera"
+                          ? "Cámara conectada. Activa la cámara y espera a iniciar el solve en el ordenador."
+                          : "Recibiendo el solve en directo."
                       : "Reintentando conexión con el servidor…"}
                   </span>
                   <div className="device-tags">
@@ -331,6 +398,16 @@ export function ConnectPage({ connections, room, onGoSolve, toast }: ConnectPage
                       <Users size={12} /> {room.clients} {room.clients === 1 ? "dispositivo" : "dispositivos"}
                     </span>
                     <span className="tag mono">tú: {name || room.deviceName}</span>
+                    {room.transport && (
+                      <span className="tag" title={room.transport.detail}>
+                        <Globe2 size={12} /> {room.transport.label}
+                      </span>
+                    )}
+                    {roomOpen && room.role === "source" && room.counts.camera > 0 && (
+                      <span className="tag ok">
+                        <Camera size={12} /> {room.counts.cameraName ? `Cámara: ${room.counts.cameraName}` : "Cámara conectada"}
+                      </span>
+                    )}
                     {roomOpen && room.role === "viewer" && room.mirror.active && (
                       <span className="tag">
                         <Radio size={12} /> señal recibida
@@ -339,7 +416,7 @@ export function ConnectPage({ connections, room, onGoSolve, toast }: ConnectPage
                   </div>
                 </div>
                 <div className="device-actions">
-                  {roomOpen && (
+                  {roomOpen && room.role !== "camera" && (
                     <button className="btn ghost" onClick={onGoSolve}>
                       <ArrowRight size={15} /> Ir a Solve
                     </button>
@@ -357,22 +434,46 @@ export function ConnectPage({ connections, room, onGoSolve, toast }: ConnectPage
               </div>
             )}
 
+            {joined && roomOpen && room.role === "source" && (
+              <div className="invite-box">
+                {qrData && <img src={qrData} alt="Código QR para unir el móvil como cámara" width={132} height={132} />}
+                <div className="invite-text">
+                  <b>Invitar al móvil</b>
+                  <p>
+                    Escanea el QR con el móvil o comparte un enlace: se unirá a la sala <span className="mono">{room.roomCode}</span> como cámara (o como espectador) y
+                    se conectará solo.
+                  </p>
+                  <div className="invite-actions">
+                    <button className="btn ghost sm" onClick={() => copyInvite("camera")}>
+                      <Camera size={14} /> Enlace cámara
+                    </button>
+                    <button className="btn ghost sm" onClick={() => copyInvite("viewer")}>
+                      <Smartphone size={14} /> Enlace espectador
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="steps-inline">
               <div className="step">
                 <span>1</span>
                 <p>
-                  Ordenador: abre TurnLab y pulsa <b>Compartir mi timer</b> (o abre aquí el puente USB de abajo).
+                  Ordenador: elige <b>Soy la fuente</b>, pulsa <b>Conectar ordenador</b> y abre <b>Solve</b>.
                 </p>
               </div>
               <div className="step">
                 <span>2</span>
                 <p>
-                  Móvil: abre la misma dirección en la red local, escribe el código <b className="mono">{roomInput}</b> y elige <b>Espectador</b>.
+                  Móvil: escanea el QR o abre el enlace de cámara (o escribe el código <b className="mono">{roomInput}</b> con rol <b>Cámara</b>) y pulsa{" "}
+                  <b>Activar cámara</b>.
                 </p>
               </div>
               <div className="step">
                 <span>3</span>
-                <p>Cuando la fuente pulse Start, el móvil mostrará el cubo 3D, el timer y los giros en directo.</p>
+                <p>
+                  En el ordenador pulsa Start y resuelve: la cámara móvil detectará los giros, aparecerán en directo y el timer se detendrá solo al completar el cubo.
+                </p>
               </div>
             </div>
           </div>
@@ -605,9 +706,16 @@ export function ConnectPage({ connections, room, onGoSolve, toast }: ConnectPage
               Solo funciona cuando la app se sirve desde el backend de Node (<code>npm run dev</code> o <code>npm start</code>). Si no aparecen puertos, escribe la ruta a mano
               (<code>COM3</code> en Windows, <code>/dev/ttyUSB0</code> en Linux/macOS) y pulsa «Buscar puertos». En Windows puede que necesites instalar el driver del adaptador.
             </Faq>
+            <Faq q="¿Cómo funciona la cámara del móvil como sensor?">
+              En el ordenador entra en <b>Conectar</b>, elige <b>Soy la fuente</b> y conecta la sala. Escanea el QR o abre el enlace de cámara en el móvil: se unirá solo
+              como <b>Cámara</b>. Pulsa <b>Activar cámara</b> en el móvil y coloca el cubo centrado en el recuadro con las caras U, F y R visibles. Cuando el ordenador
+              pulse Start, el scramble viaja al móvil, este calibra los colores y cada giro detectado aparece en el timer, el cubo 3D, el net 2D y el registro de
+              movimientos. El seguimiento visual es experimental (3×3): si se pierde, recoloca el cubo y pulsa «Reiniciar seguimiento».
+            </Faq>
             <Faq q="¿Y si el ordenador y el móvil están en redes distintas?">
-              El puente usa WebSocket a través del mismo servidor, así que ambos deben poder abrir su dirección. En local, usa la IP del ordenador (<code>https://192.168.x.x:5173</code>{" "}
-              con <code>dev:https</code>). Para redes distintas, despliega el servidor en un host accesible o usa un túnel.
+              La sala funciona sin configuración: si TurnLab no detecta su backend Node, usa automáticamente un relay seguro en la nube (MQTT sobre WSS con dos
+              servidores públicos de reserva). Por eso funciona en Vercel aunque el ordenador y el móvil estén en redes distintas o con datos móviles. Solo necesitas
+              abrir la misma web en ambos dispositivos y compartir el código o el enlace de la sala. La cámara del móvil requiere HTTPS (Vercel ya lo ofrece).
             </Faq>
           </div>
         </section>

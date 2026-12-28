@@ -1,4 +1,4 @@
-import { ArrowRight, BarChart3, Bluetooth, Clock3, Film, Keyboard, Star, Trash2, Usb } from "lucide-react";
+import { ArrowRight, BarChart3, Bluetooth, Camera, Clock3, Film, Keyboard, Star, Trash2, Usb } from "lucide-react";
 import type { Solve } from "../../shared/types";
 import { formatDateTime, formatMs, formatRelative, formatSolveTime } from "../lib/format";
 import { effectiveMs } from "../lib/stats";
@@ -9,6 +9,7 @@ const SOURCE_META: Record<Solve["source"], { label: string; icon: React.ReactNod
   bridge: { label: "Puente", icon: <Bluetooth size={12} /> },
   manual: { label: "Manual", icon: <Keyboard size={12} /> },
   video: { label: "Video", icon: <Film size={12} /> },
+  vision: { label: "Cámara", icon: <Camera size={12} /> },
 };
 
 export function SourceBadge({ source }: { source: Solve["source"] }) {

@@ -651,3 +651,37 @@
     flex: 1 1 100%;
   }
 }
+
+.mobile-camera-card { margin: 0 0 18px; overflow: hidden; }
+.mobile-camera-body { padding: 16px; display: grid; gap: 13px; }
+.camera-preview { position: relative; width: 100%; aspect-ratio: 16 / 9; max-height: none; overflow: hidden; border-radius: 13px; background: #080b10; display: grid; place-items: center; }
+.camera-preview video { width: 100%; height: 100%; object-fit: contain; display: block; }
+.camera-calib { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; transition: opacity .3s ease; }
+.camera-calib polygon { fill: rgba(198, 242, 78, .08); stroke: var(--accent); stroke-width: 1.5px; vector-effect: non-scaling-stroke; }
+.camera-calib line { stroke: rgba(255, 255, 255, .42); stroke-width: 1px; vector-effect: non-scaling-stroke; }
+.camera-calib text { fill: var(--accent); font-size: 3.4px; font-weight: 800; paint-order: stroke; stroke: rgba(0, 0, 0, .65); stroke-width: .6px; letter-spacing: .2px; }
+.camera-calib.faded { opacity: .3; }
+.camera-live-chip { position: absolute; top: 10px; left: 10px; display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px; border-radius: 999px; background: rgba(6, 9, 14, .72); color: var(--text-1); font-size: 10.5px; font-weight: 600; backdrop-filter: blur(8px); }
+.camera-live-chip i { width: 6px; height: 6px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px rgba(52, 211, 153, .18); }
+.camera-placeholder { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; color: #a8b0bc; background: #10151d; }
+.camera-placeholder small, .camera-moves small { color: var(--text-3); }
+.camera-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.camera-status { font-size: 12px; color: var(--text-2); line-height: 1.4; flex: 1 1 220px; }
+.camera-error { display: flex; gap: 8px; align-items: center; color: #fb7185; font-size: 12px; margin: 0; line-height: 1.4; }
+.camera-moves { display: grid; gap: 7px; padding: 12px; border-radius: 10px; background: var(--bg-2); border: 1px solid var(--line); }
+.camera-moves b { font-size: 12px; color: var(--text-1); }
+.camera-moves code { overflow-wrap: anywhere; color: var(--accent); min-height: 20px; font-size: 13px; }
+.camera-moves small, .camera-note { font-size: 11px; color: var(--text-3); }
+.camera-note { margin: 0; line-height: 1.5; }
+.invite-box { display: flex; gap: 14px; align-items: center; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-2); }
+.invite-box img { flex: 0 0 auto; width: 124px; height: 124px; border-radius: 10px; background: #fff; padding: 4px; }
+.invite-text { min-width: 0; display: grid; gap: 4px; }
+.invite-text b { font-size: 13px; color: var(--text-1); }
+.invite-text p { margin: 0; font-size: 12px; line-height: 1.45; color: var(--text-2); }
+.invite-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+@media (max-width: 600px) {
+  .camera-actions { align-items: flex-start; flex-direction: column; }
+  .camera-status { flex-basis: auto; }
+  .invite-box { flex-direction: column; align-items: flex-start; }
+  .invite-box img { width: 148px; height: 148px; align-self: center; }
+}

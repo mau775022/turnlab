@@ -1,1 +1,60 @@
-# turnlab
+# TurnLab — Smart Cube Lab
+
+Timer y análisis de solves en vivo para todos los eventos WCA, con laboratorio de vídeo, cubo inteligente por Bluetooth/USB y **cámara móvil como sensor de giros en tiempo real**.
+
+## Requisitos
+- Node.js 20.19+ o 22.12+
+- npm
+
+## Instalar y ejecutar en local
+```bash
+npm install
+npm run dev
+```
+Abre la dirección que indique Vite. El backend local (Express + WebSocket) escucha en `http://localhost:8787`. Para usar el móvil en la red local con cámara o Bluetooth, sirve por HTTPS:
+
+```bash
+npm run dev:https
+```
+
+Para compilar y servir solo con el backend Node:
+```bash
+npm run build
+npm start
+```
+
+## Despliegue en Vercel
+El proyecto se despliega como sitio estático de Vite (`npm run build` → `dist/`). No necesita servidor persistente:
+
+- En Vercel, importa el repositorio y deja el preset **Vite** (o usa el `vercel.json` incluido).
+- Los datos de sesiones/solves usan el backend local si existe; en Vercel se guardan en `localStorage` del navegador.
+- Las salas en directo detectan automáticamente si no hay backend y usan un **relay seguro en la nube** (MQTT sobre WSS con dos servidores públicos de respaldo: EMQX y HiveMQ). Así la laptop y el móvil pueden estar en redes distintas o con datos móviles, sin configurar nada.
+- La cámara del móvil funciona en Vercel porque el sitio se sirve por HTTPS.
+
+## Cámara móvil como sensor (laptop = timer, móvil = cámara)
+
+1. **Laptop:** abre TurnLab desplegado, entra en **Conectar → Puente ordenador ↔ móvil**, elige **Soy la fuente**, escribe un código de sala (o genera uno) y pulsa **Conectar ordenador**.
+2. **Invitar al móvil:** al conectar como fuente aparece un **código QR** y los botones **Enlace cámara** / **Enlace espectador**. Escanea el QR con el móvil (o comparte el enlace); el móvil entra directamente en la sala con el rol correcto.
+3. **Móvil:** pulsa **Activar cámara** y acepta el permiso. Verás la vista previa con la guía de las caras U/F/R y el indicador de si el ordenador está viendo la cámara.
+4. **Laptop:** ve a **Solve** y pulsa Start (Espacio). El scramble viaja automáticamente al móvil; el móvil calibra los colores y empieza a analizar el cubo.
+5. Cada giro detectado se envía a la laptop y aparece en tiempo real en el **timer**, el **cubo 3D**, el **net 2D**, la tarjeta de **Cámara móvil** con vista previa y el **registro de movimientos**. Al completar el cubo, el timer se detiene solo, como con un smart cube.
+6. Los espectadores que entren con el enlace o el código de sala ven el timer, el cubo y los giros en directo.
+
+### Consejos y límites de la visión
+- Detección visual **experimental para 3×3**, con las caras **U (superior), F (frontal) y R (derecha)** visibles y el cubo centrado en el recuadro de la guía.
+- Buena iluminación, sin tapar pegatinas con los dedos y sin mover la cámara durante el solve.
+- Si el seguimiento se pierde o la calibración no reconoce el scramble, recoloca el cubo mezclado y pulsa **Reiniciar seguimiento** en el móvil. **Recalibrar colores** vuelve a calibrar con el estado actual del cubo.
+- Para el analizador de vídeos (2×2, 3×3 y 3×3 OH) sigue disponible la calibración manual con regiones ajustables en **Video Lab**.
+- No se anuncia detección automática para Megaminx, Pyraminx, Skewb, Square-1, Clock, blindfolded ni cubos grandes.
+
+## Otras funciones
+- **Timer** con inspección WCA de 15 s, penalizaciones +2/DNF, medias oficiales y auto-stop al completar el cubo.
+- **Cubo inteligente** por Web Bluetooth (GAN, MoYu AI/Weilong, QiYi/X-Man, GoCube, Giiker…), **USB directo** por Web Serial y **puente serie** del servidor local.
+- **Sesiones** con estadísticas, historial, importación/exportación y almacenamiento local o en el backend Node.
+- **Video Lab** para subir, marcar, analizar y guardar solves desde vídeo.
+
+## Pruebas
+```bash
+npm test
+npm run build
+```

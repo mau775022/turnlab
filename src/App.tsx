@@ -302,6 +302,25 @@ export default function App() {
   });
   solverRef.current = solver;
   const { addMove, start, stop } = solver;
+  const cameraMoveCursor = useRef(0);
+  useEffect(() => {
+    if (room.role !== "source") { cameraMoveCursor.current = 0; return; }
+    if (room.cameraMoves.length < cameraMoveCursor.current) cameraMoveCursor.current = 0;
+    const pending = room.cameraMoves.slice(cameraMoveCursor.current);
+    cameraMoveCursor.current = room.cameraMoves.length;
+    for (const token of pending) {
+      // Timestamp with the laptop's own high-resolution timer: phone clocks may be skewed.
+      if (addMove(token.move, "vision")) {
+        const evCfg = getEvent(eventRef.current);
+        if (evCfg.cubic) cubeRef.current?.applyMove(token.move, true);
+      }
+    }
+  }, [room.cameraMoves, room.role, addMove]);
+
+  // Ask the phone camera for its live preview while the timer page is visible.
+  useEffect(() => {
+    room.setCameraWatch(room.role === "source" && room.status === "open" && page === "solve");
+  }, [room.role, room.status, room.setCameraWatch, page]);
 
   const handleCubeMove = useCallback(
     (move: string, source: LocalSource) => {
@@ -572,6 +591,13 @@ export default function App() {
 
   const serverInfo: SystemInfo | null = store.serverInfo;
   const storageMode: "server" | "local" = serverInfo ? "server" : "local";
+  const cameraConnected = room.role === "source" && room.counts.camera > 0;
+  const cameraInfo = {
+    connected: cameraConnected,
+    status: room.cameraStatus,
+    frame: room.cameraFrame,
+    name: room.counts.cameraName,
+  };
 
   const detailSolve = detailId ? store.db.solves.find((s) => s.id === detailId) || null : null;
   const detailSession = detailSolve ? store.db.sessions.find((s) => s.id === detailSolve.sessionId) : undefined;
@@ -710,6 +736,8 @@ export default function App() {
               onViewSessions={() => navigate("sessions")}
               onOpenEventPicker={() => setPickerOpen(true)}
               connected={connected}
+              cameraConnected={cameraConnected}
+              camera={cameraInfo}
               connectionLabel={connectionLabel}
               connectionKind={connectionKind}
               deviceName={deviceName}
@@ -765,7 +793,7 @@ export default function App() {
               onSaveSolve={handleSaveVideoSolve}
               toast={toast}
             />
-          ) : page === "connect" ? (
+          ) : page === "connect" || room.role === "camera" ? (
             <ConnectPage connections={connections} room={room} onGoSolve={() => navigate("solve")} toast={toast} />
           ) : (
             <SettingsPage

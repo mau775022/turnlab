@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import {
   Bluetooth,
+  Camera,
   ChevronDown,
   Copy,
   Flag,
@@ -10,6 +11,7 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
+  ScanLine,
   Shuffle,
   Square,
   Timer as TimerIcon,
@@ -17,6 +19,7 @@ import {
   Zap,
 } from "lucide-react";
 import type { EventId, MoveToken, Penalty, Session, Solve, SolveMeta } from "../../shared/types";
+import type { CameraPeerState, CameraPeerStatus } from "../lib/bridge";
 import type { MirrorState } from "../hooks/useRoom";
 import type { Settings } from "../hooks/useSettings";
 import { INSPECTION_MS, type TimerPhase } from "../hooks/useSolver";
@@ -61,6 +64,8 @@ export interface SolvePageProps {
   onViewSessions: () => void;
   onOpenEventPicker: () => void;
   connected: boolean;
+  cameraConnected?: boolean;
+  camera?: LiveCameraInfo;
   connectionLabel?: string;
   connectionKind?: "ble" | "usb" | "bridge" | null;
   deviceName?: string;
@@ -102,6 +107,8 @@ export function SolvePage(props: SolvePageProps) {
     onViewSessions,
     onOpenEventPicker,
     connected,
+    cameraConnected = false,
+    camera,
     connectionLabel,
     connectionKind,
     deviceName,
@@ -375,6 +382,7 @@ export function SolvePage(props: SolvePageProps) {
               phase={phase}
               autoRotate={settings.autoRotate}
               connected={connected}
+              cameraConnected={cameraConnected}
               deviceName={deviceName || connectionLabel}
               hasScramble={Boolean(scramble)}
             />
@@ -398,12 +406,25 @@ export function SolvePage(props: SolvePageProps) {
                   Gestionar
                 </button>
               </>
+            ) : cameraConnected ? (
+              <>
+                <span className="side-conn-icon on">
+                  <Camera size={15} />
+                </span>
+                <div className="side-conn-text">
+                  <b>Cámara móvil · {camera?.name || "conectada"}</b>
+                  <span>{cameraStatusText(camera?.status?.state, Boolean(camera?.status?.active)).short}</span>
+                </div>
+                <button className="btn ghost sm" onClick={onOpenConnect}>
+                  Gestionar
+                </button>
+              </>
             ) : (
               <>
                 <span className="side-conn-icon">{connIcon}</span>
                 <div className="side-conn-text">
                   <b>Modo teclado / pad</b>
-                  <span>Conecta un cubo por Bluetooth o USB</span>
+                  <span>Conecta un cubo o una cámara móvil</span>
                 </div>
                 <button className="btn ghost sm" onClick={onOpenConnect}>
                   Conectar
@@ -411,6 +432,7 @@ export function SolvePage(props: SolvePageProps) {
               </>
             )}
           </div>
+          {cameraConnected && <CameraSensorCard camera={camera} onOpenConnect={onOpenConnect} />}
           <LiveAnalysis
             cfg={cfg}
             phase={phase}
@@ -419,6 +441,9 @@ export function SolvePage(props: SolvePageProps) {
             liveMeta={liveMeta}
             onPadMove={onPadMove}
             onOpenFinal={lastSolve ? () => onOpenSolve(lastSolve) : undefined}
+            cameraConnected={cameraConnected}
+            cameraState={camera?.status?.state}
+            cameraLastMove={camera?.status?.lastMove}
           />
         </div>
       </div>
@@ -432,6 +457,88 @@ export function SolvePage(props: SolvePageProps) {
         onViewAll={onViewSessions}
       />
     </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Live phone camera sensor                                            */
+/* ------------------------------------------------------------------ */
+
+export interface LiveCameraInfo {
+  connected: boolean;
+  status: CameraPeerStatus | null;
+  frame: string | null;
+  name?: string;
+}
+
+function cameraStatusText(state?: CameraPeerState, active = false): { short: string; long: string; tone: "on" | "warn" | "off" } {
+  switch (state) {
+    case "tracking":
+      return { short: "Analizando giros en vivo", long: "Detectando cada giro del cubo y enviándolo al timer.", tone: "on" };
+    case "calibrating":
+      return { short: "Calibrando colores…", long: "Alinea el cubo dentro del recuadro del móvil y no lo muevas.", tone: "warn" };
+    case "lost":
+      return {
+        short: "Seguimiento perdido",
+        long: "Reorienta el cubo en el móvil (caras U, F y R visibles) o pulsa «Reiniciar seguimiento» allí.",
+        tone: "warn",
+      };
+    case "unsupported":
+      return { short: "Cámara no disponible", long: "Revisa el permiso de cámara y que la página se abra por HTTPS.", tone: "off" };
+    case "idle":
+      return active
+        ? { short: "Cámara activa · esperando Start", long: "Pulsa Start aquí: el scramble se enviará al móvil y empezará a analizar el cubo.", tone: "on" }
+        : { short: "Cámara lista", long: "Activa la cámara en el móvil; se sincronizará al pulsar Start aquí.", tone: "on" };
+    default:
+      return { short: "Cámara conectada", long: "Esperando a que el móvil active la cámara.", tone: "off" };
+  }
+}
+
+function CameraSensorCard({ camera, onOpenConnect }: { camera?: LiveCameraInfo; onOpenConnect: () => void }) {
+  const st = camera?.status;
+  const active = Boolean(st?.active);
+  const info = cameraStatusText(st?.state, active);
+  const name = st?.name || camera?.name;
+  return (
+    <section className={`card camera-sensor-card tone-${info.tone}`}>
+      <div className="camera-sensor-preview">
+        {camera?.frame ? (
+          <img src={camera.frame} alt="Vista en directo de la cámara móvil" />
+        ) : (
+          <span className="camera-sensor-empty">
+            <ScanLine size={22} />
+            <small>{active ? "Esperando imagen…" : "Cámara apagada"}</small>
+          </span>
+        )}
+        <span className={`camera-sensor-live ${active ? "on" : ""}`}>
+          <i /> {st?.state === "tracking" ? "EN VIVO" : active ? "CÁMARA" : "EN ESPERA"}
+        </span>
+      </div>
+      <div className="camera-sensor-meta">
+        <div className="camera-sensor-title">
+          <span className="camera-sensor-icon">
+            <Camera size={14} />
+          </span>
+          <b>Cámara móvil{name ? ` · ${name}` : ""}</b>
+        </div>
+        <p className={`camera-sensor-state tone-${info.tone}`}>{info.short}</p>
+        <p className="camera-sensor-desc">{st?.message && st.state === "unsupported" ? st.message : info.long}</p>
+        <div className="camera-sensor-tags">
+          <span className="tag">
+            <ScanLine size={12} /> {st?.moves ?? 0} giros
+          </span>
+          {st?.lastMove && (
+            <span className="tag mono">
+              último: <b>{st.lastMove}</b>
+            </span>
+          )}
+          {!active && <span className="tag">cámara inactiva</span>}
+        </div>
+      </div>
+      <button className="btn ghost sm" onClick={onOpenConnect}>
+        Gestionar
+      </button>
+    </section>
   );
 }
 

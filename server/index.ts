@@ -41,13 +41,25 @@ interface RoomState {
   updatedAt: number;
 }
 
+type RoomRole = "source" | "viewer" | "camera";
+
+interface ClientMeta {
+  role: RoomRole;
+  name: string;
+}
+
 interface Room {
   code: string;
   clients: Set<WebSocket>;
+  meta: Map<WebSocket, ClientMeta>;
   state: RoomState;
 }
 
 const rooms = new Map<string, Room>();
+
+function cleanRole(raw: unknown): RoomRole {
+  return raw === "source" || raw === "camera" ? raw : "viewer";
+}
 
 function cleanRoomCode(code: unknown): string {
   return String(code || "LOBBY").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 12) || "LOBBY";
@@ -60,6 +72,7 @@ function getRoom(code: string): Room {
     room = {
       code: clean,
       clients: new Set(),
+      meta: new Map(),
       state: { moves: [], startedAt: null, updatedAt: Date.now() },
     };
     rooms.set(clean, room);
@@ -77,23 +90,43 @@ function broadcast(room: Room, data: unknown, except?: WebSocket) {
   }
 }
 
+function countsFor(room: Room) {
+  const counts: { source: number; camera: number; viewer: number; cameraName?: string } = { source: 0, camera: 0, viewer: 0 };
+  for (const meta of room.meta.values()) {
+    counts[meta.role] += 1;
+    if (meta.role === "camera" && !counts.cameraName) counts.cameraName = meta.name;
+  }
+  return counts;
+}
+
+function sendToRole(room: Room, role: RoomRole, data: unknown) {
+  for (const [client, meta] of room.meta) {
+    if (meta.role === role) send(client, data);
+  }
+}
+
 function broadcastPresence(room: Room) {
-  broadcast(room, { type: "presence", clients: room.clients.size, room: room.code });
+  broadcast(room, { type: "presence", clients: room.clients.size, room: room.code, counts: countsFor(room) });
 }
 
 function roomPayload(room: Room) {
-  return { type: "room", room: room.code, clients: room.clients.size, state: room.state };
+  return { type: "room", room: room.code, clients: room.clients.size, state: room.state, counts: countsFor(room) };
 }
 
 function attachWebSocketHandlers(target: WebSocketServer) {
   target.on("connection", (ws, req) => {
     const url = new URL(req.url || "/ws", "http://localhost");
     const room = getRoom(url.searchParams.get("room") || "LOBBY");
-    const role = url.searchParams.get("role") || "viewer";
+    const role = cleanRole(url.searchParams.get("role"));
     const name = (url.searchParams.get("name") || "device").slice(0, 40);
     room.clients.add(ws);
+    room.meta.set(ws, { role, name });
     send(ws, { ...roomPayload(room), role, name });
     broadcastPresence(room);
+    if (role === "source") {
+      // Ask cameras to announce their status to the newly connected source.
+      sendToRole(room, "camera", { type: "camera-watch", on: true });
+    }
 
     ws.on("message", (raw) => {
       let msg: Record<string, unknown>;
@@ -108,10 +141,20 @@ function attachWebSocketHandlers(target: WebSocketServer) {
         send(ws, { type: "pong", t: Date.now() });
         return;
       }
+      if (type === "hello") {
+        send(ws, roomPayload(room));
+        return;
+      }
       if (type === "move") {
         const move = String(msg.move || "").slice(0, 16);
         if (!move) return;
         const t = Math.max(0, Number(msg.t) || 0);
+        if (role === "camera") {
+          // Camera moves are proposals: only the source accepts and republishes them.
+          sendToRole(room, "source", { type: "move", move, t, from: name });
+          return;
+        }
+        if (role !== "source") return;
         room.state.moves.push({ move, t });
         if (room.state.moves.length > 800) room.state.moves.splice(0, room.state.moves.length - 800);
         room.state.updatedAt = Date.now();
@@ -119,6 +162,7 @@ function attachWebSocketHandlers(target: WebSocketServer) {
         return;
       }
       if (type === "start") {
+        if (role !== "source") return;
         room.state = {
           moves: [],
           startedAt: Date.now(),
@@ -131,26 +175,50 @@ function attachWebSocketHandlers(target: WebSocketServer) {
         return;
       }
       if (type === "stop") {
+        if (role !== "source") return;
         room.state.startedAt = null;
         room.state.updatedAt = Date.now();
         broadcast(room, { type: "stop", timeMs: Number(msg.timeMs) || 0, from: name }, ws);
         return;
       }
       if (type === "reset") {
+        if (role !== "source") return;
         room.state.moves = [];
         room.state.startedAt = null;
         room.state.updatedAt = Date.now();
         broadcast(room, { type: "reset", from: name }, ws);
         return;
       }
-      if (type === "hello") {
-        send(ws, roomPayload(room));
+      if (type === "camera-status") {
+        if (role !== "camera") return;
+        const clean: Record<string, unknown> = { type: "camera-status", from: name };
+        for (const key of ["state", "active", "calibrated", "moves", "lastMove", "message", "event"]) {
+          if (msg[key] !== undefined) clean[key] = msg[key];
+        }
+        sendToRole(room, "source", clean);
+        return;
+      }
+      if (type === "camera-frame") {
+        if (role !== "camera" || typeof msg.data !== "string") return;
+        if (msg.data.length > 400_000) return;
+        sendToRole(room, "source", { type: "camera-frame", data: msg.data, from: name });
+        return;
+      }
+      if (type === "camera-watch") {
+        if (role !== "source") return;
+        sendToRole(room, "camera", { type: "camera-watch", on: Boolean(msg.on) });
+        return;
       }
     });
 
     ws.on("close", () => {
+      const meta = room.meta.get(ws);
       room.clients.delete(ws);
+      room.meta.delete(ws);
       broadcastPresence(room);
+      if (meta?.role === "camera") {
+        sendToRole(room, "source", { type: "camera-status", state: "off", active: false, from: meta.name, name: meta.name });
+      }
       if (room.clients.size === 0) {
         setTimeout(() => {
           const current = rooms.get(room.code);

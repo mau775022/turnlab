@@ -164,6 +164,10 @@ export function classifyFaceSamples(raw: FaceRawSamples, palette: RGB[]): Partia
   return out;
 }
 
+/**
+ * Every face turn is a candidate, even turns of hidden faces: a U/F/R camera still
+ * sees part of the stickers moved by D, L and B, so the observed colours identify them.
+ */
 const CANDIDATE_FACES = ["U", "R", "F", "D", "L", "B"] as const;
 
 function expectedFaceLabels(state: CubeState, face: Face, n: number): number[] {
@@ -238,8 +242,7 @@ export class VisionTracker {
 
   private candidates(): string[] {
     const list: string[] = [];
-    for (const face of this.faces) {
-      if (!CANDIDATE_FACES.includes(face as any)) continue;
+    for (const face of CANDIDATE_FACES) {
       list.push(face, `${face}'`, `${face}2`);
     }
     return list;
@@ -327,7 +330,7 @@ export class VisionTracker {
   }
 }
 
-/** Default quads roughly matching a classic top-front-right video framing. */
+/** Default quads roughly matching a classic top-front-right video framing (flat net). */
 export function defaultCalibration(n: number): CalibrationFace[] {
   void n;
   return [
@@ -359,4 +362,65 @@ export function defaultCalibration(n: number): CalibrationFace[] {
       ],
     },
   ];
+}
+
+/**
+ * Default quads for the live phone camera: an isometric view of a cube held with the
+ * U, F and R faces visible, meeting at the near top corner (0.50, 0.50).
+ * Corner order is clockwise: top-left, top-right, bottom-right, bottom-left.
+ */
+export function liveCameraCalibration(): CalibrationFace[] {
+  const T: [number, number] = [0.5, 0.1];
+  const L: [number, number] = [0.18, 0.31];
+  const R: [number, number] = [0.82, 0.31];
+  const C: [number, number] = [0.5, 0.5];
+  const LB: [number, number] = [0.18, 0.72];
+  const RB: [number, number] = [0.82, 0.72];
+  const CB: [number, number] = [0.5, 0.91];
+  return [
+    // U: viewed from above, back row at the top vertex, front row at the centre corner.
+    { face: "U", quad: [T, R, C, L] },
+    // F: left face, top-left corner is the far-left corner, top-right the centre corner.
+    { face: "F", quad: [L, C, CB, LB] },
+    // R: right face, top-left is the centre corner, top-right the far-right corner.
+    { face: "R", quad: [C, R, RB, CB] },
+  ];
+}
+
+/** Maps a face cell (row, col) to its normalized position inside the video frame. */
+export function faceCellCenter(face: CalibrationFace, n: number, row: number, col: number): [number, number] {
+  const u = (col + 0.5) / n;
+  const v = (row + 0.5) / n;
+  return bilinear(face.quad as Quad, u, v);
+}
+
+export interface CalibrationQuality {
+  known: number;
+  matched: number;
+  ratio: number;
+  total: number;
+}
+
+/** Compares a classified frame against the expected cube state for the sampled faces. */
+export function calibrationQuality(
+  observed: Partial<Record<Face, number[]>>,
+  state: CubeState,
+  faces: Face[],
+  n: number,
+): CalibrationQuality {
+  let known = 0;
+  let matched = 0;
+  const size = n * n;
+  for (const face of faces) {
+    const obs = observed[face];
+    if (!obs) continue;
+    const expected = state.faceColors(FACE_INDEX[face]);
+    for (let i = 0; i < size; i++) {
+      if (obs[i] === undefined || obs[i] < 0) continue;
+      known++;
+      if (obs[i] === expected[i]) matched++;
+    }
+  }
+  const total = faces.length * size;
+  return { known, matched, ratio: known ? matched / known : 0, total };
 }

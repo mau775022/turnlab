@@ -1794,3 +1794,101 @@
     text-overflow: ellipsis;
   }
 }
+
+/* Compact live cube state preview for phone-camera tracking. */
+.camera-cube-corner {
+  position: absolute;
+  z-index: 5;
+  right: 14px;
+  top: 54px;
+  width: min(190px, 34%);
+  padding: 9px;
+  border: 1px solid var(--line, rgba(255,255,255,.12));
+  border-radius: 12px;
+  background: rgba(12, 16, 24, .88);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 24px rgba(0,0,0,.24);
+  pointer-events: none;
+}
+.camera-cube-corner > b {
+  display: block;
+  margin: 0 0 6px;
+  color: var(--text-muted, #aab3c2);
+  font-size: 10px;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+.camera-cube-corner .net2d-wrap { width: 100%; }
+.camera-cube-corner .net2d { display: block; width: 100%; height: auto; }
+.camera-cube-corner .net2d-legend { display: none; }
+
+/* Live phone-camera sensor card shown in the Solve sidebar. */
+.camera-sensor-card {
+  display: grid;
+  gap: 10px;
+  padding: 10px;
+  border-radius: 16px;
+  background: var(--card);
+  overflow: hidden;
+}
+.camera-sensor-preview {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 11px;
+  overflow: hidden;
+  background: #05070b;
+  border: 1px solid var(--line);
+  display: grid;
+  place-items: center;
+}
+.camera-sensor-preview img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.camera-sensor-empty { display: flex; flex-direction: column; align-items: center; gap: 6px; color: var(--text-3); font-size: 10.5px; }
+.camera-sensor-live {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: rgba(5, 8, 12, 0.72);
+  color: var(--text-2);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  backdrop-filter: blur(6px);
+}
+.camera-sensor-live i { width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); }
+.camera-sensor-live.on { color: var(--text-1); }
+.camera-sensor-live.on i { background: var(--red); box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.22); animation: cameraPulse 1.4s ease-in-out infinite; }
+@keyframes cameraPulse { 50% { opacity: 0.45; } }
+.camera-sensor-meta { display: grid; gap: 4px; min-width: 0; }
+.camera-sensor-title { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--text-1); min-width: 0; }
+.camera-sensor-title b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.camera-sensor-icon { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 8px; background: rgba(var(--accent-rgb), 0.12); color: var(--accent); flex: 0 0 auto; }
+.camera-sensor-state { margin: 0; font-size: 12px; font-weight: 600; color: var(--text-2); }
+.camera-sensor-state.tone-on { color: var(--green); }
+.camera-sensor-state.tone-warn { color: var(--amber); }
+.camera-sensor-state.tone-off { color: var(--text-3); }
+.camera-sensor-desc { margin: 0; font-size: 11px; line-height: 1.45; color: var(--text-3); }
+.camera-sensor-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 3px; }
+.camera-sensor-card > .btn { justify-self: start; }
+
+.live-camera-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin: 0 0 12px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+}
+.live-camera-banner.on { border-color: rgba(52, 211, 153, 0.28); background: rgba(52, 211, 153, 0.07); }
+.live-camera-banner.warn { border-color: rgba(251, 191, 36, 0.28); background: rgba(251, 191, 36, 0.07); }
+.live-camera-icon { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 8px; background: rgba(var(--accent-rgb), 0.12); color: var(--accent); flex: 0 0 auto; }
+.live-camera-banner > div { display: grid; gap: 2px; min-width: 0; }
+.live-camera-banner b { font-size: 12px; color: var(--text-1); }
+.live-camera-banner small { font-size: 10.5px; color: var(--text-3); line-height: 1.35; }
