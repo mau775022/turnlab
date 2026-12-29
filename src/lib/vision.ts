@@ -25,6 +25,81 @@ export function bilinear(quad: Quad, u: number, v: number): [number, number] {
   return [topX + (botX - topX) * v, topY + (botY - topY) * v];
 }
 
+/**
+ * Maps square coordinates (u, v) ∈ [0,1]² of a face to screen coordinates using the
+ * projective transform defined by its four corners (TL, TR, BR, BL). Unlike bilinear
+ * interpolation this keeps the 3×3 grid evenly spaced on the cube even when the face is
+ * seen in perspective (a tilted phone), which is essential to sample sticker centres.
+ */
+const quadCache = new WeakMap<Quad, [number, number, number, number, number, number, number, number]>();
+function quadTransform(quad: Quad): [number, number, number, number, number, number, number, number] {
+  const cached = quadCache.get(quad);
+  if (cached) return cached;
+  const [p0, p1, p2, p3] = quad;
+  const x0 = p0[0];
+  const y0 = p0[1];
+  const x1 = p1[0];
+  const y1 = p1[1];
+  const x2 = p2[0];
+  const y2 = p2[1];
+  const x3 = p3[0];
+  const y3 = p3[1];
+  const dx1 = x1 - x2;
+  const dx2 = x3 - x2;
+  const dx3 = x0 - x1 + x2 - x3;
+  const dy1 = y1 - y2;
+  const dy2 = y3 - y2;
+  const dy3 = y0 - y1 + y2 - y3;
+  let a: number;
+  let b: number;
+  let c: number;
+  let d: number;
+  let e: number;
+  let f: number;
+  let g: number;
+  let h: number;
+  if (Math.abs(dx3) < 1e-9 && Math.abs(dy3) < 1e-9) {
+    a = x1 - x0;
+    b = x3 - x0;
+    c = x0;
+    d = y1 - y0;
+    e = y3 - y0;
+    f = y0;
+    g = 0;
+    h = 0;
+  } else {
+    const den = dx1 * dy2 - dx2 * dy1;
+    if (Math.abs(den) < 1e-12) {
+      a = x1 - x0;
+      b = x3 - x0;
+      c = x0;
+      d = y1 - y0;
+      e = y3 - y0;
+      f = y0;
+      g = 0;
+      h = 0;
+    } else {
+      g = (dx3 * dy2 - dx2 * dy3) / den;
+      h = (dx1 * dy3 - dx3 * dy1) / den;
+      a = x1 - x0 + g * x1;
+      b = x3 - x0 + h * x3;
+      c = x0;
+      d = y1 - y0 + g * y1;
+      e = y3 - y0 + h * y3;
+      f = y0;
+    }
+  }
+  const out: [number, number, number, number, number, number, number, number] = [a, b, c, d, e, f, g, h];
+  quadCache.set(quad, out);
+  return out;
+}
+
+export function quadPoint(quad: Quad, u: number, v: number): [number, number] {
+  const [a, b, c, d, e, f, g, h] = quadTransform(quad);
+  const w = g * u + h * v + 1;
+  return [(a * u + b * v + c) / w, (d * u + e * v + f) / w];
+}
+
 /** Samples the average RGB of every cell of a face quad from an ImageData buffer. */
 export function sampleFaceRGB(
   image: ImageData,
@@ -43,7 +118,7 @@ export function sampleFaceRGB(
     for (let c = 0; c < n; c++) {
       const u = (c + 0.5) / n;
       const v = (r + 0.5) / n;
-      const [cx, cy] = bilinear(quad, u, v);
+      const [cx, cy] = quadPoint(quad, u, v);
       const px = Math.round(cx * w);
       const py = Math.round(cy * h);
       let sr = 0;
@@ -183,8 +258,10 @@ export function classifyRGB(rgb: RGB, palette: RGB[]): number {
       best = i;
     }
   }
-  // Euclidean distance threshold: rejects fingers, shadows and background.
-  return bestDist <= 110 * 110 ? best : -1;
+  // Euclidean distance threshold: rejects fingers, shadows and background. Samples that
+  // straddle two stickers (blur, motion, imperfect framing) land far from every palette
+  // colour and are left as unknown instead of becoming a random misclassification.
+  return bestDist <= 88 * 88 ? best : -1;
 }
 
 export function classifyFaceSamples(raw: FaceRawSamples, palette: RGB[]): Partial<Record<Face, number[]>> {
@@ -218,6 +295,8 @@ export interface TrackerStep {
   lost: boolean;
   matched: boolean;
   mismatch: number;
+  /** Diagnostic: best candidate residual found for this frame (undefined when skipped). */
+  best?: number;
 }
 
 /**
@@ -234,10 +313,15 @@ export class VisionTracker {
   lost = false;
   private tolerance: number;
   private stableFrames: number;
+  /** Steady misreads present when calibration locked; widens the noise allowance. */
+  private baseline = 0;
   constructor(n: number, faces: Face[], scramble: string, options: TrackerOptions = {}) {
     this.n = n;
     this.faces = faces;
     this.state = applyAlgToSolved(n, tokenizeAlg(scramble));
+    // Maximum number of mismatched stickers still attributed to noise. A turn of a hidden
+    // face can change as few as 3 visible stickers on a 3x3, so only mismatches strictly
+    // below the tolerance are accepted immediately as "no change"; see process().
     this.tolerance = options.tolerance ?? (n === 2 ? 1 : n === 3 ? 3 : 2);
     this.stableFrames = options.stableFrames ?? 2;
   }
@@ -249,6 +333,21 @@ export class VisionTracker {
     this.stable = 0;
     this.lostFrames = 0;
     this.lost = false;
+    this.baseline = 0;
+  }
+
+  /**
+   * Tells the tracker how many stickers were misread while the cube was still (the
+   * `known - matched` residual of calibration). Imperfect framing or lighting leaves a
+   * few permanent misreads; the tolerance grows so real turns on top of them still fit.
+   */
+  setNoiseBaseline(mismatches: number) {
+    this.baseline = Math.max(0, Math.min(6, Math.round(Number.isFinite(mismatches) ? mismatches : 0)));
+  }
+
+  /** Mismatches still attributed to noise: base tolerance plus the observed baseline. */
+  private effectiveTolerance(): number {
+    return Math.min(8, this.n * this.n, Math.max(this.tolerance, this.baseline + 4));
   }
 
   private mismatch(observed: Partial<Record<Face, number[]>>, state: CubeState): { mismatches: number; known: number } {
@@ -284,30 +383,21 @@ export class VisionTracker {
   process(observed: Partial<Record<Face, number[]>>, timeMs: number): TrackerStep {
     const totalCells = this.faces.length * this.n * this.n;
     const current = this.mismatch(observed, this.state);
-    // If more than ~25% of stickers are unknown, the cube is occluded: skip the frame.
-    if (current.known < totalCells - Math.max(2, Math.floor(totalCells * 0.25))) {
+    // Cells that cannot be classified confidently (glare, fingers, blur) are ignored; if
+    // most of the cube is unreadable the frame is skipped without declaring it lost.
+    if (current.known < totalCells - Math.max(3, Math.floor(totalCells * 0.35))) {
       return { moves: [], lost: this.lost, matched: false, mismatch: current.mismatches };
     }
-    if (current.mismatches <= this.tolerance) {
-      // Matches the tracked state.
+    // Identical frame: nothing to explain and no candidate can improve on it.
+    if (current.mismatches === 0) {
       this.lost = false;
       this.lostFrames = 0;
       this.lastKey = null;
       this.stable = 0;
-      return { moves: [], lost: false, matched: true, mismatch: current.mismatches };
+      return { moves: [], lost: false, matched: true, mismatch: 0 };
     }
 
-    const key = this.observedKey(observed);
-    if (key === this.lastKey) this.stable++;
-    else {
-      this.lastKey = key;
-      this.stable = 1;
-    }
-
-    if (this.stable < this.stableFrames) {
-      return { moves: [], lost: this.lost, matched: false, mismatch: current.mismatches };
-    }
-
+    const tol = this.effectiveTolerance();
     const cands = this.candidates();
     // Depth 1.
     let bestScore = Infinity;
@@ -324,7 +414,7 @@ export class VisionTracker {
       }
     }
     // Depth 2 (fast turns / dropped frames).
-    if (bestScore > this.tolerance) {
+    if (bestScore > tol) {
       for (const a of cands) {
         const mid = this.state.clone();
         if (!mid.apply(a)) continue;
@@ -343,22 +433,50 @@ export class VisionTracker {
       }
     }
 
-    if (bestAlg && bestState && bestScore <= this.tolerance && current.mismatches - bestScore >= Math.max(3, this.n)) {
-      const accepted: MoveToken[] = bestAlg.map((move) => ({ move, t: Math.round(timeMs) }));
-      this.state = bestState;
-      for (const m of accepted) this.moves.push(m);
-      this.lastKey = null;
-      this.stable = 0;
-      this.lostFrames = 0;
-      this.lost = false;
-      return { moves: accepted, lost: false, matched: true, mismatch: bestScore };
+    // A turn must reduce the mismatches clearly (a hidden-face turn on a 3×3 can change as
+    // few as 3 stickers, one of which may already have been misread) and end within noise.
+    const explained =
+      bestAlg !== null && bestState !== null && bestScore <= tol && current.mismatches - bestScore >= Math.max(2, this.n - 1);
+    if (explained && bestAlg && bestState) {
+      // The same candidate move must explain several consecutive frames before it is
+      // sent, so a single noisy sample (motion blur, glare) can never fire a false turn.
+      const key = bestAlg.join(" ");
+      if (key === this.lastKey) this.stable++;
+      else {
+        this.lastKey = key;
+        this.stable = 1;
+      }
+      if (this.stable >= this.stableFrames) {
+        const accepted: MoveToken[] = bestAlg.map((move) => ({ move, t: Math.round(timeMs) }));
+        this.state = bestState;
+        for (const m of accepted) this.moves.push(m);
+        this.lastKey = null;
+        this.stable = 0;
+        this.lostFrames = 0;
+        this.lost = false;
+        return { moves: accepted, lost: false, matched: true, mismatch: bestScore };
+      }
+      return { moves: [], lost: this.lost, matched: false, mismatch: current.mismatches };
     }
 
-    // The visible colours changed but no face turn explains them. Could be a camera
-    // cut, a rotation, or a move on a hidden face.
+    // No candidate explains the frame. Within the noise tolerance the cube is still in the
+    // tracked state (e.g. 3 steady misread stickers, or a hidden-face turn of exactly
+    // `tolerance` stickers that the search above could not confirm).
+    if (current.mismatches <= tol) {
+      this.lost = false;
+      this.lostFrames = 0;
+      this.lastKey = null;
+      this.stable = 0;
+      return { moves: [], lost: false, matched: true, mismatch: current.mismatches };
+    }
+
+    // The visible colours changed and no face turn explains them: camera cut, rotation,
+    // occluded cube… Report "lost" only after a few consecutive unexplained samples.
+    this.lastKey = null;
+    this.stable = 0;
     this.lostFrames++;
     if (this.lostFrames >= 4) this.lost = true;
-    return { moves: [], lost: this.lost, matched: false, mismatch: current.mismatches };
+    return { moves: [], lost: this.lost, matched: false, mismatch: current.mismatches, best: bestScore };
   }
 }
 
@@ -511,10 +629,11 @@ export function clampLiveGuide(guide?: Partial<LiveGuide> | null, aspect = ASPEC
   const loY = -0.5 - scale * ymin;
   const hiY = 0.5 - scale * ymax;
   const pick = (v: number, lo: number, hi: number) => (lo <= hi ? Math.min(hi, Math.max(lo, v)) : (lo + hi) / 2);
+  // Round and clamp once more so the rounding step never pushes a face outside the frame.
   return {
     scale,
-    dx: round(pick(Number.isFinite(rawDx) ? rawDx : 0, loX, hiX)),
-    dy: round(pick(Number.isFinite(rawDy) ? rawDy : 0, loY, hiY)),
+    dx: pick(round(pick(Number.isFinite(rawDx) ? rawDx : 0, loX, hiX)), loX, hiX),
+    dy: pick(round(pick(Number.isFinite(rawDy) ? rawDy : 0, loY, hiY)), loY, hiY),
     rot: round(rot),
     warp: warp ? warp.map(([x, y]) => [round(x), round(y)] as Pt) : null,
   };
@@ -551,7 +670,7 @@ export function guideToCalibration(guide?: Partial<LiveGuide> | null, aspect = A
 export function faceCellCenter(face: CalibrationFace, n: number, row: number, col: number): [number, number] {
   const u = (col + 0.5) / n;
   const v = (row + 0.5) / n;
-  return bilinear(face.quad as Quad, u, v);
+  return quadPoint(face.quad as Quad, u, v);
 }
 
 export interface CalibrationQuality {
@@ -590,7 +709,7 @@ export function calibrationQuality(
  * (or keep) the colour palette: the same occlusion rule and tolerance the tracker uses.
  */
 export function calibrationMatches(quality: CalibrationQuality, tolerance = 3): boolean {
-  const minKnown = quality.total - Math.max(2, Math.floor(quality.total * 0.25));
+  const minKnown = quality.total - Math.max(4, Math.floor(quality.total * 0.35));
   return quality.known >= minKnown && quality.known - quality.matched <= tolerance;
 }
 
@@ -608,7 +727,7 @@ function isoCellPoints(pts: Pt[], n: number): Pt[] {
     const quad = keys.map((k) => pts[k]) as Quad;
     for (let r = 0; r < n; r++) {
       for (let c = 0; c < n; c++) {
-        out.push(bilinear(quad, (c + 0.5) / n, (r + 0.5) / n));
+        out.push(quadPoint(quad, (c + 0.5) / n, (r + 0.5) / n));
       }
     }
   }
@@ -649,12 +768,19 @@ function sampleIsoRGB(image: ImageData, x: number, y: number, aspect: number, ra
  * the grid sits on the cube these groups are tight and far apart from each other; when it
  * is misplaced the groups blend and the score collapses.
  */
-export function colourConsistency(samples: (RGB | null)[], expected: number[]): { score: number; good: number } {
+export function colourConsistency(sampleList: (RGB | null)[], expected: number[]): { score: number; good: number } {
   const valid: number[] = [];
   const sums = Array.from({ length: 6 }, () => [0, 0, 0, 0]);
+  // Compare chromaticity (brightness-normalised colour): shading and face orientation
+  // change brightness a lot, but not the hue of a sticker.
+  const chroma = (rgb: RGB): RGB => {
+    const s = Math.max(1, rgb[0] + rgb[1] + rgb[2]);
+    return [(rgb[0] / s) * 300, (rgb[1] / s) * 300, (rgb[2] / s) * 300];
+  };
+  const samples: (RGB | null)[] = sampleList.map((s) => (s && s[0] + s[1] + s[2] >= 64 ? chroma(s) : null));
   for (let i = 0; i < samples.length; i++) {
     const rgb = samples[i];
-    if (!rgb || rgb[0] + rgb[1] + rgb[2] < 64) continue;
+    if (!rgb) continue;
     valid.push(i);
     const g = expected[i];
     sums[g][0] += rgb[0];
@@ -699,7 +825,7 @@ export function colourConsistency(samples: (RGB | null)[], expected: number[]): 
       if (next[c][3] === 0) continue;
       const m: RGB = [next[c][0] / next[c][3], next[c][1] / next[c][3], next[c][2] / next[c][3]];
       const old = means[c];
-      if (old && rgbDistance(old, m) < 0.5) continue;
+      if (old && rgbDistance(old, m) < 0.05) continue;
       means[c] = m;
       changed = true;
     }
@@ -815,30 +941,8 @@ export function autoAlignGuide(
 
   /* ---- Stage 1: fit a rigid cube pose (yaw, pitch, roll, size, perspective, offset) ---- */
   const startGuide = start ? clampLiveGuide(start, A) : null;
-  const seeds: Pose[] = [];
   const baseF = 0.2143;
   const baseP = 0.18;
-  if (startGuide) {
-    seeds.push({
-      yaw: -0.7,
-      pitch: 0.5,
-      roll: startGuide.rot,
-      f: baseF * startGuide.scale,
-      p: baseP,
-      tx: startGuide.dx,
-      ty: startGuide.dy,
-    });
-  }
-  const yaws = startGuide ? [-0.75, -0.6, -0.45, -0.3] : [-0.9, -0.75, -0.6, -0.45, -0.3];
-  const pitches = [0.2, 0.35, 0.5, 0.68, 0.85];
-  const rolls = [-0.22, 0, 0.22];
-  for (const yaw of yaws) {
-    for (const pitch of pitches) {
-      for (const roll of rolls) {
-        seeds.push({ yaw, pitch, roll, f: baseF, p: baseP, tx: 0, ty: 0 });
-      }
-    }
-  }
 
   const clampPose = (q: Pose): Pose => ({
     yaw: Math.min(-0.15, Math.max(-1.4, q.yaw)),
@@ -891,45 +995,122 @@ export function autoAlignGuide(
     return { pose: cur, pts: curEval.pts, score: curEval.score };
   };
 
-  let bestPose: Pose | null = null;
-  let bestPts: Pt[] | null = null;
+  let bestPose = null as Pose | null;
+  let bestPts = null as Pt[] | null;
   let bestScore = -1;
-  for (const seed of seeds) {
+  const trySeed = (seed: Pose): boolean => {
     const res = climbPose(seed);
     if (res.score > bestScore) {
       bestScore = res.score;
       bestPose = res.pose;
       bestPts = res.pts;
     }
-    if (bestScore >= 0.84) break;
+    return bestScore >= 0.86;
+  };
+
+  /* Fast pass: the usual way to hold a cube in front of a phone (U, F and R visible). These
+     seeds are cheap and usually lock in a few milliseconds; the global scan below only runs
+     when the cube is off-centre, larger/smaller or held at an unusual angle. */
+  const quick: Pose[] = [];
+  if (startGuide) {
+    quick.push({
+      yaw: -0.7,
+      pitch: 0.5,
+      roll: startGuide.rot,
+      f: Math.min(Math.min(0.25, A / 2.7), baseF * startGuide.scale),
+      p: baseP,
+      tx: startGuide.dx,
+      ty: startGuide.dy,
+    });
   }
-  if (!bestPts || !bestPose) return null;
-  // Retry a couple of far-apart poses when the first pass landed on a weak local optimum.
-  if (bestScore < 0.82) {
-    for (const [yaw, pitch, roll] of [
-      [-0.82, 0.3, 0],
-      [-0.5, 0.62, 0],
-      [-0.62, 0.47, 0.2],
-      [-0.62, 0.47, -0.2],
-      [-0.38, 0.34, 0],
-      [-0.82, 0.66, 0],
-    ] as [number, number, number][]) {
-      const res = climbPose({ yaw, pitch, roll, f: baseF, p: baseP, tx: 0, ty: 0 });
-      if (res.score > bestScore) {
-        bestScore = res.score;
-        bestPose = res.pose;
-        bestPts = res.pts;
-      }
-      if (bestScore >= 0.84) break;
+  for (const yaw of [-0.75, -0.6, -0.9, -0.45, -0.3]) {
+    for (const pitch of [0.5, 0.35, 0.68, 0.2, 0.85]) {
+      for (const roll of [0, 0.2, -0.2]) quick.push({ yaw, pitch, roll, f: baseF, p: baseP, tx: 0, ty: 0 });
     }
   }
-  void bestPose;
+  let done = false;
+  for (const seed of quick) {
+    if (trySeed(seed)) {
+      done = true;
+      break;
+    }
+  }
 
-  /* ---- Stage 2: per-vertex warp to absorb rotation, foreshortening and lens/pose bias ---- */
+  /* Global coarse scan: scanning the plausible pose range on a grid and keeping the best
+     basins is far more reliable than hill-climbing one seed when the fast pass missed. */
+  if (!done) {
+    const grid: { q: Pose; score: number }[] = [];
+    const yaws = [-0.95, -0.8, -0.65, -0.5, -0.35];
+    const pitches = [0.2, 0.35, 0.5, 0.65, 0.8];
+    const rolls = [-0.18, 0, 0.18];
+    const maxF = Math.min(0.25, A / 2.7);
+    const fSeeds = [maxF * 0.64, maxF * 0.82, maxF];
+    const offsets = [-0.7, -0.35, 0, 0.35, 0.7];
+    for (const yaw of yaws) {
+      for (const pitch of pitches) {
+        for (const roll of rolls) {
+          for (const f of fSeeds) {
+            const reachX = Math.max(0.01, A / 2 - 1.3 * f);
+            const reachY = Math.max(0.01, 0.5 - 1.5 * f);
+            for (const ox of offsets) {
+              for (const oy of offsets) {
+                const q: Pose = { yaw, pitch, roll, f, p: baseP, tx: ox * reachX, ty: oy * reachY };
+                grid.push({ q, score: evaluate(poseVertices(q), false).score });
+              }
+            }
+          }
+        }
+      }
+    }
+    grid.sort((a, b) => b.score - a.score);
+    // Pick the best seeds that are not all in the same pose neighbourhood.
+    const picked: Pose[] = [];
+    for (const item of grid) {
+      if (picked.length >= 8) break;
+      const q = item.q;
+      const near = picked.some(
+        (p) =>
+          Math.abs(p.yaw - q.yaw) < 0.12 &&
+          Math.abs(p.pitch - q.pitch) < 0.12 &&
+          Math.abs(p.roll - q.roll) < 0.1 &&
+          Math.abs(p.tx - q.tx) < 0.12 &&
+          Math.abs(p.ty - q.ty) < 0.12 &&
+          Math.abs(p.f - q.f) < 0.03,
+      );
+      if (!near) picked.push(q);
+    }
+    for (const seed of picked) {
+      if (trySeed(seed)) break;
+    }
+  }
+  if (!bestPts || !bestPose) return null;
+  const dbg = (globalThis as { __ALIGN_DEBUG__?: boolean }).__ALIGN_DEBUG__;
+  if (dbg) console.log("[align] stage1", bestScore.toFixed(3), JSON.stringify(bestPose));
+
+  /* ---- Stage 2: per-vertex warp to absorb foreshortening, lens and pose bias ---- */
+  // The final goal is the real pipeline gate: sampled cells classified against the palette
+  // built from the very same frame. The colour-consistency score breaks the discrete
+  // plateaus of that gate so the hill-climb can descend smoothly towards the optimum.
+  const agreementEval = (pts: Pt[]) => {
+    const clamped = clampPts(pts);
+    const faces: CalibrationFace[] = ISO_FACE_KEYS.map(([face, keys]) => ({
+      face,
+      quad: keys.map((k) => [0.5 + clamped[k][0] / A, 0.5 + clamped[k][1]] as Pt) as Quad,
+    }));
+    const raw: FaceRawSamples = {};
+    for (const f of faces) raw[f.face] = sampleFaceRGB(image, f.quad as Quad, n);
+    const palette = calibratePalette(n, faces, expected, raw);
+    const classified = classifyFaceSamples(raw, palette);
+    const quality = calibrationQuality(classified, expected, LIVE_FACES, n);
+    const samples = isoCellPoints(clamped, n).map(([x, y]) => sampleIsoRGB(image, x, y, A, 1));
+    const consistency = colourConsistency(samples, expectedColors).score;
+    return { pts: clamped, quality, score: quality.matched + 0.5 * consistency, raw, palette, classified };
+  };
   let cur = bestPts;
-  let curEval = evaluate(cur, true);
-  for (const step of [0.035, 0.018, 0.009, 0.0045]) {
-    for (let pass = 0; pass < 4; pass++) {
+  let curEval = agreementEval(cur);
+  if (dbg) console.log("[align] stage2 start", curEval.score.toFixed(3), JSON.stringify(curEval.quality));
+  for (const step of [0.04, 0.02, 0.01, 0.005, 0.0025, 0.0012]) {
+    for (let pass = 0; pass < 8; pass++) {
       let improved = false;
       for (let k = 0; k < cur.length * 2; k++) {
         const vi = k >> 1;
@@ -938,7 +1119,7 @@ export function autoAlignGuide(
           const cand: Pt[] = cur.map((p, i) =>
             i === vi ? [p[0] + (axis === 0 ? dir * step : 0), p[1] + (axis === 0 ? 0 : dir * step)] : p,
           );
-          const ev = evaluate(cand, true);
+          const ev = agreementEval(cand);
           if (ev.score > curEval.score + 1e-4) {
             cur = ev.pts;
             curEval = ev;
@@ -951,6 +1132,10 @@ export function autoAlignGuide(
     }
   }
 
+  if (dbg) {
+    const truthPts = JSON.parse(JSON.stringify(cur));
+    console.log("[align] stage2 end", curEval.score.toFixed(3), JSON.stringify(curEval.quality), JSON.stringify(truthPts.map((p: Pt) => p.map((v) => +v.toFixed(3)))));
+  }
   const warp: Pt[] = cur.map(([x, y], i) => [x - ISO_KEYS[i][0], y - ISO_KEYS[i][1]]);
   const guide = clampLiveGuide({ scale: 1, dx: 0, dy: 0, rot: 0, warp }, A);
   const faces = liveCameraCalibration(guide.scale, guide.dx, guide.dy, A, guide.rot, guide.warp);

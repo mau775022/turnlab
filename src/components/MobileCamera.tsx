@@ -7,12 +7,14 @@ import {
   LIVE_GUIDE_SCALE_MAX,
   LIVE_GUIDE_SCALE_MIN,
   VisionTracker,
+  autoAlignGuide,
   bilinear,
   calibratePalette,
+  calibrationMatches,
   calibrationQuality,
   clampLiveGuide,
   classifyFaceSamples,
-  liveCameraCalibration,
+  guideToCalibration,
   sampleCalibrationRGB,
   type LiveGuide,
   type Quad,
@@ -23,10 +25,25 @@ import type { RoomApi } from "../hooks/useRoom";
 import type { MoveToken } from "../../shared/types";
 
 const TRACK_N = 3;
-const SAMPLE_INTERVAL_MS = 110;
-const FRAME_INTERVAL_MS = 1000;
+/** Sample at ~12 fps from a downscaled copy: fast enough for real turns, light on phones. */
+const SAMPLE_INTERVAL_MS = 80;
+const SAMPLE_WIDTH = 480;
+/** Computer preview: small JPEG at ~2 fps keeps the cloud relay responsive. */
+const FRAME_INTERVAL_MS = 450;
+const PREVIEW_WIDTH = 256;
+const PREVIEW_QUALITY = 0.4;
 const GUIDE_KEY = "turnlab.cameraGuide.v1";
 const GUIDE_RESTART_DELAY_MS = 350;
+/**
+ * Auto-fit while calibrating: tries start quickly (so a cube already in frame locks at
+ * once) and then slow down so a phone that is still being positioned keeps retrying
+ * without burning its CPU on the search.
+ */
+const AUTO_ALIGN_FAST_MS = 560;
+const AUTO_ALIGN_SLOW_MS = 1400;
+const AUTO_ALIGN_FAST_TRIES = 4;
+/** Minimum colour-consistency score accepted from an automatic guide fit. */
+const AUTO_ALIGN_MIN_SCORE = 0.85;
 
 function loadGuide(): LiveGuide {
   try {
@@ -46,8 +63,8 @@ function saveGuide(guide: LiveGuide) {
   }
 }
 
-function facesForGuide(guide: LiveGuide) {
-  return liveCameraCalibration(guide.scale, guide.dx, guide.dy);
+function facesForGuide(guide: LiveGuide, aspect: number) {
+  return guideToCalibration(guide, aspect);
 }
 
 function cameraErrorMessage(err: unknown): string {
@@ -70,7 +87,7 @@ function cameraErrorMessage(err: unknown): string {
 
 /** SVG overlay matching the three sampled face quads (U, F, R). */
 function CameraGuide({ aspect, guide, faded }: { aspect: number; guide: LiveGuide; faded: boolean }) {
-  const faces = useMemo(() => facesForGuide(guide), [guide]);
+  const faces = useMemo(() => facesForGuide(guide, aspect), [guide, aspect]);
   const h = 100 / aspect;
   const grid = useMemo(() => {
     const lines: { x1: number; y1: number; x2: number; y2: number }[] = [];
@@ -123,6 +140,8 @@ export function MobileCamera({ room }: { room: RoomApi }) {
   const expectedRef = useRef<CubeState | null>(null);
   const lastSampleRef = useRef(0);
   const calibFramesRef = useRef(0);
+  const autoTriesRef = useRef(0);
+  const lastAutoFrameRef = useRef(0);
   const activeRef = useRef(false);
   const mountedRef = useRef(true);
   const phaseRef = useRef<CameraPeerState>("idle");
@@ -140,12 +159,16 @@ export function MobileCamera({ room }: { room: RoomApi }) {
   const [error, setError] = useState("");
   const [moves, setMoves] = useState<MoveToken[]>([]);
   const [aspect, setAspect] = useState(16 / 9);
+  const aspectRef = useRef(aspect);
+  aspectRef.current = aspect;
   const [guide, setGuide] = useState<LiveGuide>(loadGuide);
   const [guideEpoch, setGuideEpoch] = useState(0);
   const guideRef = useRef(guide);
   guideRef.current = guide;
   const guideRestartRef = useRef(false);
   const guideTimerRef = useRef(0);
+  const lastPreviewRef = useRef("");
+  const alignedKeyRef = useRef<string | null>(null);
   const statusTextRef = useRef("Cámara lista. Pulsa «Activar cámara» para empezar.");
   const dragRef = useRef<{ id: number; x: number; y: number; base: LiveGuide } | null>(null);
 
@@ -179,7 +202,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
    * after the last adjustment so the new quads are sampled; mid-tracking it is locked.
    */
   const commitGuide = useCallback((next: LiveGuide) => {
-    const clamped = clampLiveGuide(next);
+    const clamped = clampLiveGuide(next, aspectRef.current);
     guideRef.current = clamped;
     setGuide(clamped);
     saveGuide(clamped);
@@ -189,6 +212,8 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       const current = phaseRef.current;
       if (current !== "calibrating" && current !== "idle") return;
       guideRestartRef.current = true;
+      // Let the idle pre-alignment try again with the guide the user just chose.
+      alignedKeyRef.current = null;
       setGuideEpoch((e) => e + 1);
     }, GUIDE_RESTART_DELAY_MS);
   }, []);
@@ -206,6 +231,8 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       expectedRef.current = null;
       activeRef.current = false;
       calibratedRef.current = false;
+      alignedKeyRef.current = null;
+      lastPreviewRef.current = "";
       if (videoRef.current) videoRef.current.srcObject = null;
       if (mountedRef.current) setActive(false);
       if (room.role === "camera" && room.status === "open") applyStatus("idle", nextText, { calibrated: false, moves: movesCountRef.current });
@@ -297,7 +324,18 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       if (!video) return;
       video.srcObject = stream;
       await video.play();
-      if (video.videoWidth && video.videoHeight) setAspect(video.videoWidth / video.videoHeight);
+      if (video.videoWidth && video.videoHeight) {
+        const a = video.videoWidth / video.videoHeight;
+        aspectRef.current = a;
+        setAspect(a);
+        // Re-fit the saved guide to the real video aspect (portrait / landscape).
+        const fitted = clampLiveGuide(guideRef.current, a);
+        if (JSON.stringify(fitted) !== JSON.stringify(guideRef.current)) {
+          guideRef.current = fitted;
+          setGuide(fitted);
+          saveGuide(fitted);
+        }
+      }
       const track = stream.getVideoTracks()[0];
       track?.addEventListener("ended", () => {
         if (activeRef.current) {
@@ -307,6 +345,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       });
       activeRef.current = true;
       calibratedRef.current = false;
+      alignedKeyRef.current = null;
       movesCountRef.current = 0;
       lastMoveRef.current = undefined;
       setMoves([]);
@@ -333,12 +372,14 @@ export function MobileCamera({ room }: { room: RoomApi }) {
   const restartTracking = () => {
     const sync = syncRef.current;
     if (!sync || !activeRef.current) return;
-    const faces = facesForGuide(guideRef.current);
+    const faces = facesForGuide(guideRef.current, aspectRef.current);
     trackerRef.current = new VisionTracker(TRACK_N, faces.map((f) => f.face), sync.scramble);
     paletteRef.current = null;
     expectedRef.current = applyAlgToSolved(TRACK_N, tokenizeAlg(sync.scramble));
     calibratedRef.current = false;
     calibFramesRef.current = 0;
+    autoTriesRef.current = 0;
+    lastAutoFrameRef.current = -Infinity;
     movesCountRef.current = 0;
     lastMoveRef.current = undefined;
     setMoves([]);
@@ -356,6 +397,8 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     expectedRef.current = tracker.state.clone();
     calibratedRef.current = false;
     calibFramesRef.current = 0;
+    autoTriesRef.current = 0;
+    lastAutoFrameRef.current = -Infinity;
     applyStatus("calibrating", "Recalibrando colores con el estado actual del cubo. Mantenlo quieto en el recuadro…", { calibrated: false });
   };
 
@@ -372,13 +415,18 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     }
     const guideChanged = guideRestartRef.current;
     guideRestartRef.current = false;
-    const faces = facesForGuide(guideRef.current);
-    const tracker = new VisionTracker(TRACK_N, faces.map((f) => f.face), sync.scramble);
+    const frameAspect = () => (video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : aspectRef.current);
+    let guideUsed = guideRef.current;
+    let faces = facesForGuide(guideUsed, frameAspect());
+    const faceNames = faces.map((f) => f.face);
+    const tracker = new VisionTracker(TRACK_N, faceNames, sync.scramble);
     trackerRef.current = tracker;
     paletteRef.current = null;
     expectedRef.current = applyAlgToSolved(TRACK_N, tokenizeAlg(sync.scramble));
     calibratedRef.current = false;
     calibFramesRef.current = 0;
+    autoTriesRef.current = 0;
+    lastAutoFrameRef.current = -Infinity;
     lastSampleRef.current = 0;
     movesCountRef.current = 0;
     lastMoveRef.current = undefined;
@@ -392,6 +440,11 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       { calibrated: false, moves: 0, lastMove: null },
     );
 
+    const lockCalibration = (message: string, moves = movesCountRef.current) => {
+      calibratedRef.current = true;
+      applyStatus("tracking", message, { calibrated: true, moves, lastMove: lastMoveRef.current ?? null });
+    };
+
     const tick = (now: number) => {
       if (!activeRef.current || !streamRef.current) return;
       rafRef.current = requestAnimationFrame(tick);
@@ -399,32 +452,77 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       if (now - lastSampleRef.current < SAMPLE_INTERVAL_MS) return;
       lastSampleRef.current = now;
 
-      const scale = Math.min(1, 640 / video.videoWidth);
-      canvas.width = Math.max(64, Math.round(video.videoWidth * scale));
-      canvas.height = Math.max(64, Math.round(video.videoHeight * scale));
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const scale = Math.min(1, SAMPLE_WIDTH / video.videoWidth);
+      const cw = Math.max(64, Math.round(video.videoWidth * scale));
+      const ch = Math.max(64, Math.round(video.videoHeight * scale));
+      if (canvas.width !== cw || canvas.height !== ch) {
+        canvas.width = cw;
+        canvas.height = ch;
+      }
+      ctx.drawImage(video, 0, 0, cw, ch);
+      const image = ctx.getImageData(0, 0, cw, ch);
 
       const tr = trackerRef.current;
       if (!tr) return;
+      const aspect = cw / ch;
+
+      // The user may have dragged/resized the guide while calibrating: sample the new quads
+      // right away and give auto-fit a fresh start instead of overwriting their change.
+      if (!paletteRef.current && guideRef.current !== guideUsed) {
+        guideUsed = guideRef.current;
+        faces = facesForGuide(guideUsed, aspect);
+        autoTriesRef.current = 0;
+        lastAutoFrameRef.current = -Infinity;
+      }
       const raw = sampleCalibrationRGB(image, faces, TRACK_N);
 
       if (!paletteRef.current) {
         calibFramesRef.current++;
         const expected = expectedRef.current;
         if (!expected) return;
+
+        // 1) Calibrate directly with the guide currently on screen.
         const palette = calibratePalette(TRACK_N, faces, expected, raw);
         const classified = classifyFaceSamples(raw, palette);
-        const quality = calibrationQuality(classified, tr.state, faces.map((f) => f.face), TRACK_N);
-        const visible = quality.known >= Math.ceil(quality.total * 0.75);
-        if (visible && quality.ratio >= 0.8) {
+        const quality = calibrationQuality(classified, expected, faceNames, TRACK_N);
+        if (calibrationMatches(quality)) {
           paletteRef.current = palette;
-          calibratedRef.current = true;
-          applyStatus("tracking", "Colores calibrados. Gira el cubo con normalidad: cada giro se envía al ordenador.", { calibrated: true });
-        } else if (calibFramesRef.current === 12) {
+          lockCalibration("Colores calibrados. Gira el cubo con normalidad: cada giro se envía al ordenador.", 0);
+          return;
+        }
+
+        // 2) The cube is not under the guide (or is seen at a different angle): fit the
+        //    guide to the cube automatically instead of staying stuck in calibration.
+        const alignEvery = autoTriesRef.current < AUTO_ALIGN_FAST_TRIES ? AUTO_ALIGN_FAST_MS : AUTO_ALIGN_SLOW_MS;
+        if (now - lastAutoFrameRef.current >= alignEvery) {
+          lastAutoFrameRef.current = now;
+          autoTriesRef.current++;
+          const aligned = autoAlignGuide(image, expected, TRACK_N, aspect, guideUsed);
+          if (aligned && aligned.score >= AUTO_ALIGN_MIN_SCORE && calibrationMatches(aligned.quality)) {
+            // `aligned.guide` is already clamped to this frame's aspect and its palette was
+            // computed from those exact quads, so keep it untouched.
+            const fitted = aligned.guide;
+            guideUsed = fitted;
+            guideRef.current = fitted;
+            setGuide(fitted);
+            saveGuide(fitted);
+            faces = facesForGuide(fitted, aspect);
+            paletteRef.current = aligned.palette;
+            lockCalibration("Recuadro ajustado y colores calibrados. Gira el cubo con normalidad: cada giro se envía al ordenador.", 0);
+            return;
+          }
+        }
+
+        if (calibFramesRef.current === 12) {
           applyStatus(
             "calibrating",
-            "Aún no se reconoce el cubo: colócalo mezclado según el scramble y pulsa «Reiniciar seguimiento».",
+            "Alineando el recuadro con el cubo… manténlo quieto con las caras U, F y R visibles.",
+            { calibrated: false },
+          );
+        } else if (calibFramesRef.current === 45) {
+          applyStatus(
+            "calibrating",
+            "Aún no se reconoce el cubo: colócalo mezclado según el scramble dentro del recuadro o pulsa «Reiniciar seguimiento».",
             { calibrated: false },
           );
         }
@@ -464,6 +562,71 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, room.cameraStart?.nonce, guideEpoch]);
 
+  /*
+   * Pre-alignment while the timer is idle: the computer sends the current scramble, so the
+   * phone can fit the guide to the cube before Start is pressed. When the solve begins the
+   * quads are already on the cube and colours lock on the very first frames.
+   */
+  const preparedScramble = room.prepared?.scramble || "";
+  const preparedKey = preparedScramble ? `${room.prepared?.event || ""}|${preparedScramble}` : "";
+  useEffect(() => {
+    if (!active || room.cameraStart || !preparedKey || alignedKeyRef.current === preparedKey) return;
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d", { willReadFrequently: true });
+    if (!video || !canvas || !ctx) return;
+    const expected = applyAlgToSolved(TRACK_N, tokenizeAlg(preparedScramble));
+    let cancelled = false;
+    let timer = 0;
+    let tries = 0;
+    const schedule = (ms: number) => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(run, ms);
+    };
+    const run = () => {
+      if (cancelled || !activeRef.current || syncRef.current) return;
+      if (!video.videoWidth || !video.videoHeight) {
+        schedule(300);
+        return;
+      }
+      const scale = Math.min(1, SAMPLE_WIDTH / video.videoWidth);
+      const cw = Math.max(64, Math.round(video.videoWidth * scale));
+      const ch = Math.max(64, Math.round(video.videoHeight * scale));
+      if (canvas.width !== cw || canvas.height !== ch) {
+        canvas.width = cw;
+        canvas.height = ch;
+      }
+      ctx.drawImage(video, 0, 0, cw, ch);
+      const image = ctx.getImageData(0, 0, cw, ch);
+      const aspect = cw / ch;
+      const aligned = autoAlignGuide(image, expected, TRACK_N, aspect, guideRef.current);
+      if (aligned && aligned.score >= AUTO_ALIGN_MIN_SCORE && calibrationMatches(aligned.quality)) {
+        const fitted = aligned.guide;
+        guideRef.current = fitted;
+        setGuide(fitted);
+        saveGuide(fitted);
+        alignedKeyRef.current = preparedKey;
+        if (!cancelled && !syncRef.current) {
+          applyStatus("idle", "Cubo alineado. Pulsa Start en el ordenador: los giros se detectarán desde el primer momento.", { calibrated: false });
+        }
+        return;
+      }
+      tries++;
+      if (tries === 2 && !cancelled && !syncRef.current) {
+        applyStatus("idle", "Cámara activa. Coloca el cubo con las caras U, F y R en el recuadro y pulsa Start en el ordenador.", { calibrated: false });
+      }
+      // Give up after a few tries: the tracking loop will fit the guide again on Start.
+      if (tries >= 8) return;
+      schedule(tries < 3 ? 700 : 1900);
+    };
+    schedule(150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, room.cameraStart?.nonce, preparedKey, guideEpoch, applyStatus]);
+
   /* Lightweight live preview for the computer, independent from the solve tracking. */
   useEffect(() => {
     if (!active || !room.cameraWatch) return;
@@ -473,19 +636,25 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       if (!video || !frameCanvas || !video.videoWidth) return;
       const fctx = frameCanvas.getContext("2d");
       if (!fctx) return;
-      const fw = 320;
-      const fh = Math.max(120, Math.round((fw * video.videoHeight) / video.videoWidth));
+      const fw = PREVIEW_WIDTH;
+      const fh = Math.max(96, Math.round((fw * video.videoHeight) / video.videoWidth));
       if (frameCanvas.width !== fw || frameCanvas.height !== fh) {
         frameCanvas.width = fw;
         frameCanvas.height = fh;
       }
       fctx.drawImage(video, 0, 0, fw, fh);
       try {
-        room.publishCameraFrame(frameCanvas.toDataURL("image/jpeg", 0.5));
+        const url = frameCanvas.toDataURL("image/jpeg", PREVIEW_QUALITY);
+        // A still scene encodes to the exact same JPEG every tick: skip the upload so the
+        // relay only carries frames that actually changed on screen.
+        if (url === lastPreviewRef.current) return;
+        lastPreviewRef.current = url;
+        room.publishCameraFrame(url);
       } catch {
         /* ignore encoder hiccups */
       }
     };
+    lastPreviewRef.current = "";
     sendFrame();
     const timer = window.setInterval(sendFrame, FRAME_INTERVAL_MS);
     return () => window.clearInterval(timer);
@@ -515,9 +684,10 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     if (!drag || drag.id !== e.pointerId || !canAdjustGuide) return;
     const rect = e.currentTarget.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
+    // Guide offsets are in video-height units, so both axes use the preview height.
     commitGuide({
-      scale: drag.base.scale,
-      dx: drag.base.dx + (e.clientX - drag.x) / rect.width,
+      ...drag.base,
+      dx: drag.base.dx + (e.clientX - drag.x) / rect.height,
       dy: drag.base.dy + (e.clientY - drag.y) / rect.height,
     });
   };

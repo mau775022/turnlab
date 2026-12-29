@@ -322,6 +322,13 @@ export default function App() {
     room.setCameraWatch(room.role === "source" && room.status === "open" && page === "solve");
   }, [room.role, room.status, room.setCameraWatch, page]);
 
+  // Share the current scramble while idle so the phone can pre-align the cube and
+  // calibrate colours before Start, instead of racing to calibrate as the solve begins.
+  useEffect(() => {
+    if (room.role !== "source" || room.status !== "open" || solver.phase !== "idle" || !scramble) return;
+    room.publishPrepare({ event, scramble });
+  }, [room.role, room.status, room.publishPrepare, room.counts.camera, solver.phase, event, scramble]);
+
   const handleCubeMove = useCallback(
     (move: string, source: LocalSource) => {
       const evCfg = getEvent(eventRef.current);

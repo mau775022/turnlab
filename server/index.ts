@@ -53,6 +53,10 @@ interface Room {
   clients: Set<WebSocket>;
   meta: Map<WebSocket, ClientMeta>;
   state: RoomState;
+  /** True while a source on the timer page is asking phones to stream the live preview. */
+  watching: boolean;
+  /** Scramble announced by the timer while idle so phones can pre-align the cube. */
+  prepared: { event: EventId; scramble: string } | null;
 }
 
 const rooms = new Map<string, Room>();
@@ -74,6 +78,8 @@ function getRoom(code: string): Room {
       clients: new Set(),
       meta: new Map(),
       state: { moves: [], startedAt: null, updatedAt: Date.now() },
+      watching: false,
+      prepared: null,
     };
     rooms.set(clean, room);
   }
@@ -125,7 +131,15 @@ function attachWebSocketHandlers(target: WebSocketServer) {
     broadcastPresence(room);
     if (role === "source") {
       // Ask cameras to announce their status to the newly connected source.
-      sendToRole(room, "camera", { type: "camera-watch", on: true });
+      sendToRole(room, "camera", { type: "camera-watch", on: room.watching });
+    }
+    if (role === "camera" && room.watching) {
+      // A phone that joins after the timer opened must still know its preview is wanted;
+      // otherwise it never sends frames and the laptop stays on "Esperando imagen…".
+      send(ws, { type: "camera-watch", on: true });
+    }
+    if (role === "camera" && room.prepared) {
+      send(ws, { type: "prepare", ...room.prepared });
     }
 
     ws.on("message", (raw) => {
@@ -161,8 +175,17 @@ function attachWebSocketHandlers(target: WebSocketServer) {
         broadcast(room, { type: "move", move, t, from: name }, ws);
         return;
       }
+      if (type === "prepare") {
+        if (role !== "source") return;
+        const scramble = String(msg.scramble || "");
+        if (!scramble) return;
+        room.prepared = { event: (msg.event as EventId) || "333", scramble };
+        sendToRole(room, "camera", { type: "prepare", ...room.prepared });
+        return;
+      }
       if (type === "start") {
         if (role !== "source") return;
+        room.prepared = null;
         room.state = {
           moves: [],
           startedAt: Date.now(),
@@ -206,7 +229,8 @@ function attachWebSocketHandlers(target: WebSocketServer) {
       }
       if (type === "camera-watch") {
         if (role !== "source") return;
-        sendToRole(room, "camera", { type: "camera-watch", on: Boolean(msg.on) });
+        room.watching = Boolean(msg.on);
+        sendToRole(room, "camera", { type: "camera-watch", on: room.watching });
         return;
       }
     });
@@ -218,6 +242,11 @@ function attachWebSocketHandlers(target: WebSocketServer) {
       broadcastPresence(room);
       if (meta?.role === "camera") {
         sendToRole(room, "source", { type: "camera-status", state: "off", active: false, from: meta.name, name: meta.name });
+      }
+      if (meta?.role === "source" && room.watching && ![...room.meta.values()].some((m) => m.role === "source")) {
+        // The timer page went away: stop asking phones to stream preview frames.
+        room.watching = false;
+        sendToRole(room, "camera", { type: "camera-watch", on: false });
       }
       if (room.clients.size === 0) {
         setTimeout(() => {

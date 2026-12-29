@@ -72,6 +72,7 @@ export function useRoom() {
   const [transport, setTransport] = useState<TransportInfo | null>(null);
   const [mirror, setMirror] = useState<MirrorState>(EMPTY_MIRROR);
   const [cameraStart, setCameraStart] = useState<CameraStartInfo | null>(null);
+  const [prepared, setPrepared] = useState<{ event: EventId; scramble: string } | null>(null);
   const [cameraMoves, setCameraMoves] = useState<MoveToken[]>([]);
   const [cameraStatus, setCameraStatus] = useState<CameraPeerStatus | null>(null);
   const [cameraFrame, setCameraFrame] = useState<string | null>(null);
@@ -101,6 +102,7 @@ export function useRoom() {
       setTransport(null);
       setMirror(EMPTY_MIRROR);
       setCameraStart(null);
+      setPrepared(null);
       setCameraMoves([]);
       setCameraStatus(null);
       setCameraFrame(null);
@@ -207,6 +209,11 @@ export function useRoom() {
             finalMs: null,
           });
         },
+        onPrepare: (info) => {
+          if (clientRef.current !== client) return;
+          if (roleRef.current !== "camera" || !info.scramble) return;
+          setPrepared((prev) => (prev && prev.event === info.event && prev.scramble === info.scramble ? prev : info));
+        },
         onMove: (move, t) => {
           if (clientRef.current !== client) return;
           if (roleRef.current === "source") {
@@ -270,6 +277,7 @@ export function useRoom() {
     setTransport(null);
     setMirror(EMPTY_MIRROR);
     setCameraStart(null);
+    setPrepared(null);
     setCameraMoves([]);
     setCameraStatus(null);
     setCameraFrame(null);
@@ -318,6 +326,11 @@ export function useRoom() {
 
   const dismissMirror = useCallback(() => setMirror(EMPTY_MIRROR), []);
 
+  const publishPrepare = useCallback((info: { event: EventId; scramble: string }) => {
+    const c = clientRef.current;
+    if (c && roleRef.current === "source" && info.scramble) c.publishPrepare(info);
+  }, []);
+
   const publishCameraMove = useCallback((move: string, t: number) => {
     const c = clientRef.current;
     if (c && roleRef.current === "camera") c.publishCameraMove(move, t);
@@ -356,10 +369,12 @@ export function useRoom() {
     transport,
     mirror,
     cameraStart,
+    prepared,
     cameraMoves,
     cameraStatus,
     cameraFrame,
     cameraWatch,
+    publishPrepare,
     publishCameraMove,
     publishCameraStatus,
     publishCameraFrame,

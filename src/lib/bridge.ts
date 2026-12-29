@@ -715,9 +715,15 @@ export class RoomClient {
       this.cloudWatchTimer = null;
     }
     this.send({ type: "camera-watch", on });
-    if (this.transport === "cloud" && on) {
+    if (on) {
+      // Repeat the request so a phone that connects or reconnects later starts streaming
+      // the preview without waiting for the timer to toggle it again.
       this.cloudWatchTimer = setInterval(() => {
-        if (this.connected) this.broadcastWatch();
+        if (this.transport === "cloud") {
+          if (this.connected) this.broadcastWatch();
+        } else if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.send({ type: "camera-watch", on: true });
+        }
       }, HEARTBEAT_MS);
     }
   }
