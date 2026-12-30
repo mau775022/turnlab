@@ -3,6 +3,8 @@ import {
   Database,
   Download,
   FileJson,
+  Gauge,
+  Hand,
   HardDrive,
   Info,
   Keyboard,
@@ -17,7 +19,7 @@ import {
   Volume2,
 } from "lucide-react";
 import type { SystemInfo } from "../lib/api";
-import { ACCENTS, type AccentKey, type Settings } from "../hooks/useSettings";
+import { ACCENTS, HOLD_MAX_MS, HOLD_MIN_MS, type AccentKey, type Settings } from "../hooks/useSettings";
 import type { ToastFn } from "../lib/ui";
 
 interface SettingsPageProps {
@@ -140,6 +142,39 @@ export function SettingsPage({
               onChange={(v) => onChange("inspection", v)}
             />
             <ToggleRow
+              icon={<Hand size={16} />}
+              title="Mantener pulsado para iniciar"
+              desc="Estilo csTimer: mantén pulsado Espacio o el reloj hasta que se llene la barra y suelta para arrancar. Un toque corto no inicia."
+              checked={settings.holdToStart}
+              onChange={(v) => onChange("holdToStart", v)}
+            />
+            <div className={`toggle-row slider-row ${settings.holdToStart ? "" : "is-disabled"}`}>
+              <span className="toggle-icon">
+                <Gauge size={16} />
+              </span>
+              <div className="toggle-text">
+                <b>
+                  Sensibilidad de pulsación <span className="slider-value">{(settings.holdTimeMs / 1000).toFixed(1)} s</span>
+                </b>
+                <span>Cuánto hay que mantener pulsado antes de que el timer quede listo para arrancar al soltar.</span>
+                <input
+                  type="range"
+                  className="settings-range"
+                  min={HOLD_MIN_MS}
+                  max={HOLD_MAX_MS}
+                  step={50}
+                  value={settings.holdTimeMs}
+                  disabled={!settings.holdToStart}
+                  aria-label="Tiempo de pulsación para iniciar el timer"
+                  onChange={(e) => onChange("holdTimeMs", Number(e.target.value))}
+                />
+                <span className="slider-scale">
+                  <i>Más sensible · 0.1 s</i>
+                  <i>Más estable · 1.0 s</i>
+                </span>
+              </div>
+            </div>
+            <ToggleRow
               icon={<Volume2 size={16} />}
               title="Sonidos del timer"
               desc="Señales breves al iniciar la inspección, arrancar y detener el cronómetro."
@@ -221,7 +256,7 @@ export function SettingsPage({
               <span className="shortcut-keys">
                 <kbd>Espacio</kbd>
               </span>
-              <span>Iniciar inspección y solve · detener el timer</span>
+              <span>Iniciar inspección y solve (mantener pulsado y soltar) · detener el timer</span>
             </div>
             <div className="shortcut-row">
               <span className="shortcut-keys">

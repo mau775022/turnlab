@@ -224,7 +224,7 @@ function attachWebSocketHandlers(target: WebSocketServer) {
       if (type === "camera-frame") {
         if (role !== "camera" || typeof msg.data !== "string") return;
         if (msg.data.length > 400_000) return;
-        sendToRole(room, "source", { type: "camera-frame", data: msg.data, from: name });
+        sendToRole(room, "source", { type: "camera-frame", data: msg.data, ts: typeof msg.ts === "number" ? msg.ts : undefined, from: name });
         return;
       }
       if (type === "camera-watch") {

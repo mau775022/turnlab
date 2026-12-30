@@ -20,6 +20,7 @@ import { SolveDetailModal } from "./components/SolveDetailModal";
 import { ToastHost, type ToastItem } from "./components/Toast";
 import { useConnections } from "./hooks/useConnections";
 import { useDataStore } from "./hooks/useDataStore";
+import { useHoldStart } from "./hooks/useHoldStart";
 import { useRoom } from "./hooks/useRoom";
 import { useSettings } from "./hooks/useSettings";
 import { useSolver, type LocalSource } from "./hooks/useSolver";
@@ -40,6 +41,7 @@ const EVENT_KEY = "turnlab.event.v1";
 const ACTIVE_KEY = "turnlab.active-sessions.v1";
 
 const PAGES: Page[] = ["solve", "sessions", "video", "connect", "settings"];
+const EMPTY_MOVES: string[] = [];
 
 function pageFromHash(): Page {
   const h = window.location.hash.replace(/^#\/?/, "").split("?")[0] as Page;
@@ -109,6 +111,14 @@ export default function App() {
   const [scrambleLoadingEvent, setScrambleLoadingEvent] = useState<EventId | null>(null);
   const [cubeResetNonce, setCubeResetNonce] = useState(0);
   const cubeRef = useRef<Cube3DHandle>(null);
+  /**
+   * Moves applied to the visual cube while idle/inspection (e.g. turns made on a Bluetooth
+   * cube before pressing Start). They are kept with the scramble they belong to so the 3D
+   * cube can be rebuilt on the Solve page after navigating away (Connect → Solve). When a
+   * solve stops the finished solve's moves are stored so the solved cube survives navigation
+   * until the next scramble arrives.
+   */
+  const [cubePreview, setCubePreview] = useState<{ key: string; moves: string[] }>({ key: "", moves: [] });
 
   const cfg = getEvent(event);
   const scramble = scrambles[event] || "";
@@ -121,6 +131,8 @@ export default function App() {
   settingsRef.current = settings;
   const scramblesRef = useRef(scrambles);
   scramblesRef.current = scrambles;
+  const previewKeyRef = useRef("");
+  previewKeyRef.current = `${event}|${scramble}`;
   const activeMapRef = useRef(activeMap);
   activeMapRef.current = activeMap;
   const storeRef = useRef(store);
@@ -276,6 +288,8 @@ export default function App() {
 
   const handleSolve = useCallback(
     async (raw: Solve) => {
+      // Keep the solved cube state in the preview so returning to Solve still shows it.
+      setCubePreview({ key: `${raw.event}|${raw.scramble}`, moves: raw.moves.map((m) => m.move) });
       const session = await ensureSessionFor(raw.event);
       await addSolve({ ...raw, sessionId: session.id });
       if (settingsRef.current.autoNextScramble) {
@@ -293,7 +307,11 @@ export default function App() {
     sound: settings.sound,
     callbacks: {
       onSolve: handleSolve,
-      onBegin: () => setCubeResetNonce((n) => n + 1),
+      onBegin: () => {
+        // A fresh run starts from the scrambled state: drop any idle preview moves.
+        setCubePreview({ key: previewKeyRef.current, moves: [] });
+        setCubeResetNonce((n) => n + 1);
+      },
       onStart: (info) => room.publishStart(info),
       onMove: (move, t) => room.publishMove(move, t),
       onStop: (timeMs) => room.publishStop(timeMs),
@@ -301,7 +319,31 @@ export default function App() {
     },
   });
   solverRef.current = solver;
-  const { addMove, start, stop } = solver;
+  const { addMove } = solver;
+
+  /* ------------------------------------------------------------------ */
+  /* Timer trigger (hold-to-start, csTimer style)                        */
+  /* ------------------------------------------------------------------ */
+  const handleTimerAction = useCallback(() => {
+    const s = solverRef.current;
+    if (!s) return;
+    if (s.phase === "running") s.stop();
+    else s.start();
+  }, []);
+
+  const {
+    hold: holdState,
+    press: holdPress,
+    release: holdRelease,
+    cancel: holdCancel,
+    tap: holdTap,
+  } = useHoldStart({
+    enabled: settings.holdToStart,
+    holdMs: settings.holdTimeMs,
+    running: solver.phase === "running",
+    sound: settings.sound,
+    onTrigger: handleTimerAction,
+  });
   const cameraMoveCursor = useRef(0);
   useEffect(() => {
     if (room.role !== "source") { cameraMoveCursor.current = 0; return; }
@@ -332,6 +374,16 @@ export default function App() {
   const handleCubeMove = useCallback(
     (move: string, source: LocalSource) => {
       const evCfg = getEvent(eventRef.current);
+      const phase = solverRef.current?.phase ?? "idle";
+      if (phase !== "running") {
+        // Idle / inspection: the move is not part of a timed solve, but the cube should
+        // still react (and remember it if we are on another page) so the 3D view on the
+        // timer page matches the physical cube.
+        const key = previewKeyRef.current;
+        setCubePreview((prev) => ({ key, moves: [...(prev.key === key ? prev.moves : []), move] }));
+        if (evCfg.cubic) cubeRef.current?.applyMove(move, true);
+        return;
+      }
       if (!addMove(move, source)) return;
       if (evCfg.cubic) cubeRef.current?.applyMove(move, true);
     },
@@ -546,7 +598,8 @@ export default function App() {
         e.preventDefault();
         if (e.repeat) return;
         (document.activeElement as HTMLElement | null)?.blur?.();
-        solverRef.current?.start();
+        // Starts the hold timer (or stops at once while running / when hold is disabled).
+        holdPress();
         return;
       }
       if (e.repeat) return;
@@ -563,9 +616,33 @@ export default function App() {
         if (last) actionsRef.current.penaltyLast(last.penalty === "DNF" ? "OK" : "DNF");
       }
     };
+    // Releasing Space completes (or cancels) the hold started on keydown.
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code !== "Space") return;
+      if (isTyping(e.target)) return;
+      holdRelease();
+    };
+    // Losing focus while holding must never leave the timer armed.
+    const onBlur = () => holdCancel();
+    const onVisibility = () => {
+      if (document.hidden) holdCancel();
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [room.mirror.active]);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [room.mirror.active, holdPress, holdRelease, holdCancel]);
+
+  // Navigating away or entering mirror mode cancels a pending hold.
+  useEffect(() => {
+    holdCancel();
+  }, [page, room.mirror.active, holdCancel]);
 
   // Warn before closing while a solve is running.
   useEffect(() => {
@@ -598,6 +675,12 @@ export default function App() {
 
   const serverInfo: SystemInfo | null = store.serverInfo;
   const storageMode: "server" | "local" = serverInfo ? "server" : "local";
+  // Moves the 3D cube must show when the Solve page (re)mounts: the live solve's moves
+  // while running, or the idle preview / finished solve moves otherwise.
+  const previewKey = `${event}|${scramble}`;
+  const idlePreviewMoves = cubePreview.key === previewKey ? cubePreview.moves : EMPTY_MOVES;
+  const cubePreviewMoves = solver.phase === "running" ? solver.moves.map((m) => m.move) : idlePreviewMoves;
+
   const cameraConnected = room.role === "source" && room.counts.camera > 0;
   const cameraInfo = {
     connected: cameraConnected,
@@ -731,12 +814,18 @@ export default function App() {
               session={activeSession}
               settings={settings}
               onToggleSetting={updateSetting}
-              onStart={start}
-              onStop={() => stop()}
+              previewMoves={cubePreviewMoves}
+              holdState={holdState}
+              onHoldPress={holdPress}
+              onHoldRelease={holdRelease}
+              onHoldCancel={holdCancel}
+              onTimerTap={holdTap}
               onReset={() => {
                 solver.reset();
+                setCubePreview({ key: previewKeyRef.current, moves: [] });
                 setCubeResetNonce((n) => n + 1);
               }}
+              onLogManualSolve={handleLogSolve}
               onPadMove={handlePadMove}
               onOpenSolve={(s) => setDetailId(s.id)}
               onDeleteSolve={handleDeleteSolve}

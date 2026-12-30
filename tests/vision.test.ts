@@ -315,6 +315,47 @@ describe("VisionTracker", () => {
     expect(second.lost).toBe(false);
   });
 
+  it("detects two fast turns that land between samples", () => {
+    const scramble = "R U F' L2 D B R2 U'";
+    const start = scrambleState(scramble);
+    const tracker = new VisionTracker(N, ["U", "F", "R"], scramble);
+    const initial = classifyFaceSamples(frameFromState(start), calibratePalette(N, FACES, start, frameFromState(start)));
+    expect(tracker.process(initial, 0).matched).toBe(true);
+
+    const next = start.clone();
+    expect(next.apply("R")).toBe(true);
+    expect(next.apply("U")).toBe(true);
+    const raw = frameFromState(next);
+    const observed = classifyFaceSamples(raw, calibratePalette(N, FACES, next, raw));
+    expect(tracker.process(observed, 100).moves).toEqual([]);
+    const accepted = tracker.process(observed, 200);
+    expect(accepted.moves.map((m) => m.move)).toEqual(["R", "U"]);
+    // The internal state must match the physical cube so the following turn is incremental.
+    expect(tracker.state.faceColors(0)).toEqual(next.faceColors(0));
+    expect(tracker.moves.map((m) => m.move)).toEqual(["R", "U"]);
+  });
+
+  it("chains consecutive turns without losing the state", () => {
+    const scramble = "R U F' L2 D B R2 U'";
+    const start = scrambleState(scramble);
+    const tracker = new VisionTracker(N, ["U", "F", "R"], scramble);
+    const raw0 = frameFromState(start);
+    tracker.process(classifyFaceSamples(raw0, calibratePalette(N, FACES, start, raw0)), 0);
+    const seq = ["R", "U'", "F2", "D", "L2", "B"];
+    const state = start.clone();
+    let t = 100;
+    for (const mv of seq) {
+      expect(state.apply(mv)).toBe(true);
+      const raw = frameFromState(state);
+      const obs = classifyFaceSamples(raw, calibratePalette(N, FACES, state, raw));
+      tracker.process(obs, t);
+      const res = tracker.process(obs, t + 50);
+      expect(res.moves.map((m) => m.move)).toEqual([mv]);
+      t += 200;
+    }
+    expect(tracker.moves.map((m) => m.move)).toEqual(seq);
+  });
+
   it("flags tracking as lost after unexplained colour changes", () => {
     const scramble = "R U F'";
     const state = scrambleState(scramble);

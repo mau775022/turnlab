@@ -59,6 +59,54 @@ export function parseTimeInput(text: string): number | null {
   return null;
 }
 
+export interface ParsedManualTime {
+  timeMs: number;
+  penalty: Penalty;
+}
+
+const MAX_MANUAL_TIME_MS = 24 * 3600 * 1000;
+
+/**
+ * Parses the manual time entry used on the Solve page.
+ *
+ * Accepted formats:
+ * - `12.34`, `1:02.50`, `1:02:03.45` (also with a comma decimal separator);
+ * - csTimer-style digits only: the last two digits are centiseconds (`12345` → 123.45 s,
+ *   `1234` → 12.34 s, `123` → 1.23 s, `12` → 0.12 s);
+ * - optional penalty markers: a trailing `+` means +2 and `DNF` (before or after the time)
+ *   marks the attempt as DNF.
+ *
+ * Returns `null` when the text is not a valid time in (0, 24 h].
+ */
+export function parseManualTimeInput(text: string): ParsedManualTime | null {
+  let raw = text.trim().toLowerCase();
+  if (!raw) return null;
+  let penalty: Penalty = "OK";
+  if (/dnf/.test(raw)) {
+    penalty = "DNF";
+    raw = raw.replace(/dnf/g, "").trim();
+  }
+  if (raw.endsWith("+")) {
+    if (penalty !== "DNF") penalty = "+2";
+    raw = raw.slice(0, -1).trim();
+  }
+  raw = raw.replace(/\s+/g, "");
+  if (!raw) return null;
+
+  let ms: number | null = null;
+  if (/^[0-9]+$/.test(raw)) {
+    // Digit-only entry (csTimer style): right-align centiseconds.
+    const padded = raw.padStart(3, "0");
+    const sec = Number(padded.slice(0, -2));
+    const cent = Number(padded.slice(-2));
+    ms = sec * 1000 + cent * 10;
+  } else if (/^[0-9.,:]+$/.test(raw)) {
+    ms = parseTimeInput(raw);
+  }
+  if (ms === null || !Number.isFinite(ms) || ms <= 0 || ms > MAX_MANUAL_TIME_MS) return null;
+  return { timeMs: ms, penalty };
+}
+
 export function formatDuration(totalSeconds: number): string {
   if (!Number.isFinite(totalSeconds) || totalSeconds < 0) return "0:00";
   const s = Math.round(totalSeconds);

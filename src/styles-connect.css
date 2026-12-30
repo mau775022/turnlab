@@ -657,10 +657,33 @@
 .camera-preview { position: relative; width: 100%; aspect-ratio: 16 / 9; max-height: none; overflow: hidden; border-radius: 13px; background: #080b10; display: grid; place-items: center; }
 .camera-preview video { width: 100%; height: 100%; object-fit: contain; display: block; }
 .camera-calib { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; transition: opacity .3s ease; }
-.camera-calib polygon { fill: rgba(198, 242, 78, .08); stroke: var(--accent); stroke-width: 1.5px; vector-effect: non-scaling-stroke; }
-.camera-calib line { stroke: rgba(255, 255, 255, .42); stroke-width: 1px; vector-effect: non-scaling-stroke; }
-.camera-calib text { fill: var(--accent); font-size: 3.4px; font-weight: 800; paint-order: stroke; stroke: rgba(0, 0, 0, .65); stroke-width: .6px; letter-spacing: .2px; }
-.camera-calib.faded { opacity: .3; }
+.camera-calib polygon.camera-face { fill: rgba(198, 242, 78, .07); stroke: var(--accent); stroke-width: 1.6px; vector-effect: non-scaling-stroke; transition: fill .2s ease, stroke-opacity .2s ease; }
+.camera-calib line { stroke: rgba(255, 255, 255, .38); stroke-width: 1px; vector-effect: non-scaling-stroke; transition: stroke-opacity .2s ease; }
+.camera-calib text { fill: var(--accent); font-size: 3.4px; font-weight: 800; paint-order: stroke; stroke: rgba(0, 0, 0, .65); stroke-width: .6px; letter-spacing: .2px; transition: opacity .2s ease; }
+.camera-calib .camera-sticker { stroke: rgba(4, 7, 12, .62); stroke-width: 1px; vector-effect: non-scaling-stroke; fill-opacity: .5; transition: fill-opacity .14s linear; }
+.camera-calib .camera-sticker.unknown { fill: rgba(255, 255, 255, .08); stroke-dasharray: 2 2; stroke: rgba(255, 255, 255, .45); }
+/* While tracking, the frame fades out so the live coloured stickers stand out like a scanner. */
+.camera-calib.faded polygon.camera-face { fill: transparent; stroke-opacity: .5; }
+.camera-calib.faded line { stroke-opacity: .22; }
+.camera-calib.faded text { opacity: .55; }
+.camera-calib.faded .camera-sticker { fill-opacity: .74; }
+.camera-scan-beam { position: absolute; left: 0; right: 0; top: 0; height: 16%; pointer-events: none; background: linear-gradient(180deg, transparent, rgba(198, 242, 78, .2) 55%, rgba(198, 242, 78, .72) 92%, transparent); mix-blend-mode: screen; animation: cameraScanBeam 1.35s ease-in-out infinite alternate; }
+@keyframes cameraScanBeam {
+  from { transform: translateY(-8%); opacity: .55; }
+  to { transform: translateY(560%); opacity: 1; }
+}
+.camera-move-flash { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 8px 18px; border-radius: 14px; background: rgba(6, 9, 14, .78); border: 1px solid rgba(198, 242, 78, .55); color: var(--accent); font-family: var(--font-mono); font-size: clamp(26px, 7vw, 46px); font-weight: 800; letter-spacing: -.02em; box-shadow: 0 14px 44px rgba(0, 0, 0, .5), 0 0 34px rgba(198, 242, 78, .22); pointer-events: none; animation: cameraMoveFlash 1.3s ease forwards; }
+@keyframes cameraMoveFlash {
+  0% { opacity: 0; transform: translate(-50%, -50%) scale(.72); }
+  12% { opacity: 1; transform: translate(-50%, -50%) scale(1.06); }
+  24% { transform: translate(-50%, -50%) scale(1); }
+  72% { opacity: 1; }
+  100% { opacity: 0; transform: translate(-50%, -52%) scale(.96); }
+}
+.camera-scan-chip { position: absolute; top: 10px; right: 10px; display: inline-flex; align-items: center; gap: 5px; padding: 5px 9px; border-radius: 999px; background: rgba(6, 9, 14, .72); border: 1px solid rgba(255, 255, 255, .12); color: var(--text-1); font-size: 10.5px; font-weight: 700; backdrop-filter: blur(8px); }
+.camera-scan-chip svg { color: var(--amber); }
+.camera-scan-chip.ok { border-color: rgba(198, 242, 78, .42); color: var(--accent); }
+.camera-scan-chip.ok svg { color: var(--accent); }
 .camera-live-chip { position: absolute; top: 10px; left: 10px; display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px; border-radius: 999px; background: rgba(6, 9, 14, .72); color: var(--text-1); font-size: 10.5px; font-weight: 600; backdrop-filter: blur(8px); }
 .camera-live-chip i { width: 6px; height: 6px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px rgba(52, 211, 153, .18); }
 .camera-placeholder { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; color: #a8b0bc; background: #10151d; }

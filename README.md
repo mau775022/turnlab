@@ -37,8 +37,8 @@ El proyecto se despliega como sitio estático de Vite (`npm run build` → `dist
 2. **Invitar al móvil:** al conectar como fuente aparece un **código QR** y los botones **Enlace cámara** / **Enlace espectador**. Escanea el QR con el móvil (o comparte el enlace); el móvil entra directamente en la sala con el rol correcto.
 3. **Móvil:** espera a que el botón **Activar cámara** se habilite (la sala tarda un par de segundos en conectar) y pulsa; acepta el permiso. Verás la vista previa con la guía de las caras U/F/R y el indicador de si el ordenador está viendo la cámara.
 4. **Encajar el recuadro:** con la cámara activa, **arrastra sobre la imagen** para mover la guía de tres caras y usa el deslizador **Recuadro del cubo** para cambiar su tamaño hasta que encaje con el cubo real (U arriba, F a la izquierda, R a la derecha). El ajuste se guarda en ese móvil. Se puede ajustar mientras la cámara está lista o calibrando; una vez que está detectando giros queda bloqueado (pulsa **Reiniciar seguimiento** para volver a ajustarlo).
-5. **Laptop:** ve a **Solve** y pulsa Start (Espacio). El scramble viaja automáticamente al móvil; el móvil calibra los colores y empieza a analizar el cubo.
-6. Cada giro detectado se envía a la laptop y aparece en tiempo real en el **timer**, el **cubo 3D**, el **net 2D**, la tarjeta de **Cámara móvil** con vista previa y el **registro de movimientos**. Al completar el cubo, el timer se detiene solo, como con un smart cube.
+5. **Laptop:** ve a **Solve** y mantén pulsado Espacio (o el reloj) hasta que se llene la barra y suelta para arrancar (estilo csTimer). El scramble viaja automáticamente al móvil; el móvil calibra los colores y empieza a analizar el cubo. Mientras tanto, en el móvil el escáner va coloreando las pegatinas reconocidas y muestra un destello con cada giro detectado.
+6. Cada giro detectado se envía a la laptop y aparece en tiempo real en el **timer**, el **cubo 3D**, el **net 2D**, la tarjeta de **Cámara móvil** con vista previa y el **registro de movimientos**. Al completar el cubo, el timer se detiene solo, como con un smart cube. La vista previa del móvil se envía a baja resolución y sin acumular fotogramas antiguos para que no se atasque.
 7. Los espectadores que entren con el enlace o el código de sala ven el timer, el cubo y los giros en directo.
 8. Si la red se corta un momento (WiFi/datos móviles), la cámara del móvil sigue activa y la sala se reconecta sola; el estado del sensor se vuelve a anunciar a la laptop.
 
@@ -51,7 +51,9 @@ El proyecto se despliega como sitio estático de Vite (`npm run build` → `dist
 
 ## Otras funciones
 - **Timer** con inspección WCA de 15 s, penalizaciones +2/DNF, medias oficiales y auto-stop al completar el cubo.
-- **Cubo inteligente** por Web Bluetooth (GAN, MoYu AI/Weilong, QiYi/X-Man, GoCube, Giiker…), **USB directo** por Web Serial y **puente serie** del servidor local.
+- **Inicio manteniendo pulsado** (estilo csTimer) con sensibilidad ajustable (0,1–1,0 s), barra de progreso y aviso al quedar listo; se puede desactivar desde el propio timer o en Ajustes.
+- **Registro manual de tiempos** desde el timer (botón *Tiempo manual*): acepta `12.34`, `1:02.50` o solo dígitos (`12345` = 123.45 s), penalización y movimientos opcionales, y lo guarda en la sesión y evento activos con el scramble actual.
+- **Cubo inteligente** por Web Bluetooth (GAN, MoYu AI/Weilong, QiYi/X-Man, GoCube, Giiker…), **USB directo** por Web Serial y **puente serie** del servidor local. Los giros hechos con el cubo desconectado del timer (en reposo o en inspección) se conservan al volver a **Solve**, igual que el estado resuelto tras terminar un solve.
 - **Sesiones** con estadísticas, historial, importación/exportación y almacenamiento local o en el backend Node.
 - **Video Lab** para subir, marcar, analizar y guardar solves desde vídeo.
 

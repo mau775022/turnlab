@@ -82,6 +82,8 @@ export function useRoom() {
   const roleRef = useRef<RoomRole | null>(null);
   const nameRef = useRef(deviceName);
   const sourceStateRef = useRef<RoomStatePayload>({ moves: [], startedAt: null, event: "333", scramble: "", sourceName: deviceName });
+  /** Newest camera frame timestamp already shown; older (late/queued) frames are dropped. */
+  const lastCameraFrameTsRef = useRef(0);
 
   const join = useCallback(
     (code: string, nextRole: RoomRole, name?: string) => {
@@ -107,6 +109,7 @@ export function useRoom() {
       setCameraStatus(null);
       setCameraFrame(null);
       setCameraWatchState(false);
+      lastCameraFrameTsRef.current = 0;
 
       client.connect({
         onStatus: (s) => {
@@ -184,6 +187,7 @@ export function useRoom() {
           if (nextCounts) {
             setCounts(nextCounts);
             if (nextCounts.camera === 0) {
+              lastCameraFrameTsRef.current = 0;
               setCameraStatus((prev) => (prev ? null : prev));
               setCameraFrame((prev) => (prev ? null : prev));
             }
@@ -251,9 +255,19 @@ export function useRoom() {
           if (roleRef.current !== "source") return;
           setCameraStatus((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
         },
-        onCameraFrame: (dataUrl) => {
+        onCameraFrame: (dataUrl, ts) => {
           if (clientRef.current !== client) return;
           if (roleRef.current !== "source") return;
+          // The relay can deliver frames slightly out of order or late after a stall; only
+          // newer frames are shown so the preview never jumps back to a stale image.
+          if (typeof ts === "number") {
+            const last = lastCameraFrameTsRef.current;
+            // Drop out-of-order frames, but accept a large backwards jump as a phone clock reset.
+            if (ts < last && last - ts < 5000) return;
+            lastCameraFrameTsRef.current = ts;
+          } else {
+            lastCameraFrameTsRef.current += 1;
+          }
           setCameraFrame(dataUrl);
         },
         onCameraWatch: (on) => {
@@ -282,6 +296,7 @@ export function useRoom() {
     setCameraStatus(null);
     setCameraFrame(null);
     setCameraWatchState(false);
+    lastCameraFrameTsRef.current = 0;
   }, []);
 
   const publishStart = useCallback((info: { event: EventId; scramble: string }) => {
@@ -341,9 +356,9 @@ export function useRoom() {
     if (c && roleRef.current === "camera") c.publishCameraStatus(next);
   }, []);
 
-  const publishCameraFrame = useCallback((dataUrl: string) => {
+  const publishCameraFrame = useCallback((dataUrl: string, ts?: number) => {
     const c = clientRef.current;
-    if (c && roleRef.current === "camera") c.publishCameraFrame(dataUrl);
+    if (c && roleRef.current === "camera") c.publishCameraFrame(dataUrl, ts);
   }, []);
 
   const setCameraWatch = useCallback((on: boolean) => {

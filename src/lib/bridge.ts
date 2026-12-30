@@ -48,7 +48,7 @@ export interface RoomHandlers {
   onReset?: () => void;
   onPrepare?: (info: { event: EventId; scramble: string }) => void;
   onCameraStatus?: (status: CameraPeerStatus) => void;
-  onCameraFrame?: (dataUrl: string) => void;
+  onCameraFrame?: (dataUrl: string, ts?: number) => void;
   onCameraWatch?: (on: boolean) => void;
   onSerial?: (info: { status: string; path?: string; baud?: number }) => void;
 }
@@ -336,7 +336,7 @@ export class RoomClient {
         this.handlers.onCameraStatus?.(cleanCameraStatus(msg, msg.from));
         break;
       case "camera-frame":
-        if (typeof msg.data === "string") this.handlers.onCameraFrame?.(msg.data);
+        if (typeof msg.data === "string") this.handlers.onCameraFrame?.(msg.data, typeof msg.ts === "number" ? msg.ts : undefined);
         break;
       case "camera-watch":
         this.handlers.onCameraWatch?.(Boolean(msg.on));
@@ -596,7 +596,9 @@ export class RoomClient {
         if (this.role === "source" && msg.role === "camera") this.handlers.onCameraStatus?.(cleanCameraStatus(msg, msg.name || msg.from));
         break;
       case "camera-frame":
-        if (this.role === "source" && msg.role === "camera" && typeof msg.data === "string") this.handlers.onCameraFrame?.(msg.data);
+        if (this.role === "source" && msg.role === "camera" && typeof msg.data === "string") {
+          this.handlers.onCameraFrame?.(msg.data, typeof msg.ts === "number" ? msg.ts : undefined);
+        }
         break;
       case "camera-watch":
         if (this.role === "source" || msg.role !== "source") break;
@@ -700,8 +702,8 @@ export class RoomClient {
     this.publishTo("source", { type: "camera-status", ...status });
   }
 
-  publishCameraFrame(dataUrl: string) {
-    this.publishTo("source", { type: "camera-frame", data: dataUrl });
+  publishCameraFrame(dataUrl: string, ts = Date.now()) {
+    this.publishTo("source", { type: "camera-frame", data: dataUrl, ts });
   }
 
   publishCameraMove(move: string, t: number) {

@@ -9,6 +9,17 @@ export const ACCENTS: Record<AccentKey, { label: string; accent: string; rgb: st
   amber: { label: "Ámbar", accent: "#fbbf24", rgb: "251, 191, 36", ink: "#1c1203" },
 };
 
+/** Sensitivity limits for the csTimer-style hold-to-start timer (milliseconds). */
+export const HOLD_MIN_MS = 100;
+export const HOLD_MAX_MS = 1000;
+export const HOLD_DEFAULT_MS = 300;
+
+export function clampHoldMs(value: unknown): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) return HOLD_DEFAULT_MS;
+  return Math.round(Math.min(HOLD_MAX_MS, Math.max(HOLD_MIN_MS, n)));
+}
+
 export interface Settings {
   inspection: boolean;
   autoNextScramble: boolean;
@@ -17,6 +28,10 @@ export interface Settings {
   accent: AccentKey;
   confirmDelete: boolean;
   showMoveTimes: boolean;
+  /** Require holding Space / the timer button before the timer can start (csTimer style). */
+  holdToStart: boolean;
+  /** How long the button must be held before releasing starts the timer. */
+  holdTimeMs: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -27,15 +42,24 @@ export const DEFAULT_SETTINGS: Settings = {
   accent: "lime",
   confirmDelete: false,
   showMoveTimes: false,
+  holdToStart: true,
+  holdTimeMs: HOLD_DEFAULT_MS,
 };
 
 const KEY = "turnlab.settings.v1";
+
+function sanitize(raw: Partial<Settings>): Settings {
+  const merged = { ...DEFAULT_SETTINGS, ...raw };
+  merged.holdTimeMs = clampHoldMs(merged.holdTimeMs);
+  merged.holdToStart = merged.holdToStart !== false;
+  return merged;
+}
 
 export function useSettings() {
   const [settings, setSettings] = useState<Settings>(() => {
     try {
       const raw = localStorage.getItem(KEY);
-      if (raw) return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<Settings>) };
+      if (raw) return sanitize(JSON.parse(raw) as Partial<Settings>);
     } catch {
       /* ignore */
     }
@@ -59,7 +83,10 @@ export function useSettings() {
   }, [settings.accent]);
 
   const update = useCallback(<K extends keyof Settings>(key: K, value: Settings[K]) => {
-    setSettings((prev) => ({ ...prev, [key]: value }));
+    setSettings((prev) => {
+      const next = key === "holdTimeMs" ? (clampHoldMs(value) as Settings[K]) : value;
+      return { ...prev, [key]: next };
+    });
   }, []);
 
   const reset = useCallback(() => setSettings(DEFAULT_SETTINGS), []);
@@ -67,8 +94,10 @@ export function useSettings() {
   return { settings, update, reset };
 }
 
+export type BeepKind = "start" | "stop" | "inspect" | "warn" | "ready";
+
 /** Short UI sounds generated with WebAudio (no assets needed). */
-export function playBeep(kind: "start" | "stop" | "inspect" | "warn" = "start") {
+export function playBeep(kind: BeepKind = "start") {
   try {
     const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
     if (!AudioCtx) return;
@@ -78,7 +107,7 @@ export function playBeep(kind: "start" | "stop" | "inspect" | "warn" = "start") 
     osc.connect(gain);
     gain.connect(ctx.destination);
     const now = ctx.currentTime;
-    const freq = kind === "start" ? 660 : kind === "stop" ? 520 : kind === "inspect" ? 440 : 300;
+    const freq = kind === "start" ? 660 : kind === "stop" ? 520 : kind === "inspect" ? 440 : kind === "ready" ? 880 : 300;
     osc.type = "sine";
     osc.frequency.setValueAtTime(freq, now);
     gain.gain.setValueAtTime(0.0001, now);

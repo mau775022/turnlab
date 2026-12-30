@@ -1,5 +1,5 @@
 import type { CalibrationFace, Face, MoveToken } from "../../shared/types";
-import { CubeState, FACE_RGB, FACE_INDEX } from "./cubeState";
+import { CubeState, FACE_RGB, FACE_INDEX, permutationForMove } from "./cubeState";
 import { applyAlgToSolved } from "./cubeState";
 import { tokenizeAlg } from "./notation";
 
@@ -279,9 +279,8 @@ export function classifyFaceSamples(raw: FaceRawSamples, palette: RGB[]): Partia
  */
 const CANDIDATE_FACES = ["U", "R", "F", "D", "L", "B"] as const;
 
-function expectedFaceLabels(state: CubeState, face: Face, n: number): number[] {
-  return state.faceColors(FACE_INDEX[face]);
-}
+const CANDIDATE_MOVES: string[] = [];
+for (const face of CANDIDATE_FACES) CANDIDATE_MOVES.push(face, `${face}'`, `${face}2`);
 
 export interface TrackerOptions {
   /** Maximum sticker mismatches still accepted as a match (noise). */
@@ -315,6 +314,18 @@ export class VisionTracker {
   private stableFrames: number;
   /** Steady misreads present when calibration locked; widens the noise allowance. */
   private baseline = 0;
+  /** Facelet indices (into the full 6·n² state) sampled on the tracked faces. */
+  private readonly cells: Int32Array;
+  /** Candidate move list (18 quarter/half turns) and their full facelet permutations. */
+  private readonly moveNames: string[];
+  private readonly perms: Int32Array[];
+  /** For every candidate, the source facelet index that lands on each tracked cell. */
+  private readonly singleSrc: Int32Array[];
+  /** Composed source maps for every ordered pair of candidates (fast turns / dropped frames). */
+  private readonly pairSrc: Int32Array[];
+  /** Observed sticker colours for the tracked cells (-1 = unknown), reused every frame. */
+  private readonly obs: Int8Array;
+
   constructor(n: number, faces: Face[], scramble: string, options: TrackerOptions = {}) {
     this.n = n;
     this.faces = faces;
@@ -324,6 +335,43 @@ export class VisionTracker {
     // below the tolerance are accepted immediately as "no change"; see process().
     this.tolerance = options.tolerance ?? (n === 2 ? 1 : n === 3 ? 3 : 2);
     this.stableFrames = options.stableFrames ?? 2;
+
+    const size = n * n;
+    this.cells = new Int32Array(faces.length * size);
+    let k = 0;
+    for (const face of faces) {
+      const base = FACE_INDEX[face] * size;
+      for (let i = 0; i < size; i++) this.cells[k++] = base + i;
+    }
+    this.obs = new Int8Array(this.cells.length);
+
+    // Precompute how every candidate turn moves the tracked cells. Scoring a candidate is
+    // then a handful of array lookups instead of cloning and mutating the whole cube.
+    this.moveNames = [];
+    this.perms = [];
+    for (const mv of CANDIDATE_MOVES) {
+      const perm = permutationForMove(n, mv);
+      if (!perm) continue;
+      this.moveNames.push(mv);
+      this.perms.push(perm);
+    }
+    this.singleSrc = this.perms.map((perm) => {
+      const src = new Int32Array(this.cells.length);
+      for (let j = 0; j < this.cells.length; j++) src[j] = perm[this.cells[j]];
+      return src;
+    });
+    const count = this.moveNames.length;
+    this.pairSrc = new Array(count * count);
+    for (let a = 0; a < count; a++) {
+      const permA = this.perms[a];
+      for (let b = 0; b < count; b++) {
+        const permB = this.perms[b];
+        const src = new Int32Array(this.cells.length);
+        // Apply a first, then b: new[dest] = mid[permB[dest]] = state[permA[permB[dest]]].
+        for (let j = 0; j < this.cells.length; j++) src[j] = permA[permB[this.cells[j]]];
+        this.pairSrc[a * count + b] = src;
+      }
+    }
   }
 
   reset(scramble: string) {
@@ -350,39 +398,49 @@ export class VisionTracker {
     return Math.min(8, this.n * this.n, Math.max(this.tolerance, this.baseline + 4));
   }
 
-  private mismatch(observed: Partial<Record<Face, number[]>>, state: CubeState): { mismatches: number; known: number } {
+  /** Loads the observed colours into the reusable buffer and counts known/mismatched cells. */
+  private readObserved(observed: Partial<Record<Face, number[]>>): { mismatches: number; known: number } {
+    const size = this.n * this.n;
+    const f = this.state.f;
     let mismatches = 0;
     let known = 0;
-    const size = this.n * this.n;
+    let k = 0;
     for (const face of this.faces) {
       const obs = observed[face];
-      if (!obs) continue;
-      const expected = expectedFaceLabels(state, face, this.n);
-      for (let i = 0; i < size; i++) {
-        if (obs[i] === undefined || obs[i] < 0) continue;
+      const base = FACE_INDEX[face] * size;
+      for (let i = 0; i < size; i++, k++) {
+        const c = obs ? obs[i] : undefined;
+        if (c === undefined || c < 0) {
+          this.obs[k] = -1;
+          continue;
+        }
+        this.obs[k] = c;
         known++;
-        if (obs[i] !== expected[i]) mismatches++;
+        if (f[base + i] !== c) mismatches++;
       }
     }
     return { mismatches, known };
   }
 
-  private observedKey(observed: Partial<Record<Face, number[]>>): string {
-    return this.faces.map((f) => (observed[f] || []).map((c) => (c < 0 ? "?" : c)).join("")).join("|");
-  }
-
-  private candidates(): string[] {
-    const list: string[] = [];
-    for (const face of CANDIDATE_FACES) {
-      list.push(face, `${face}'`, `${face}2`);
+  /** Number of observed cells that disagree with the colours predicted by the source map. */
+  private score(src: Int32Array, cutoff: number): number {
+    const f = this.state.f;
+    const obs = this.obs;
+    let mm = 0;
+    for (let j = 0; j < obs.length; j++) {
+      const o = obs[j];
+      if (o >= 0 && f[src[j]] !== o) {
+        mm++;
+        if (mm >= cutoff) break;
+      }
     }
-    return list;
+    return mm;
   }
 
   /** Processes one sampled frame. Returns accepted moves (0, 1 or 2) and diagnostics. */
   process(observed: Partial<Record<Face, number[]>>, timeMs: number): TrackerStep {
-    const totalCells = this.faces.length * this.n * this.n;
-    const current = this.mismatch(observed, this.state);
+    const totalCells = this.cells.length;
+    const current = this.readObserved(observed);
     // Cells that cannot be classified confidently (glare, fingers, blur) are ignored; if
     // most of the cube is unreadable the frame is skipped without declaring it lost.
     if (current.known < totalCells - Math.max(3, Math.floor(totalCells * 0.35))) {
@@ -398,46 +456,37 @@ export class VisionTracker {
     }
 
     const tol = this.effectiveTolerance();
-    const cands = this.candidates();
-    // Depth 1.
+    const count = this.moveNames.length;
+    // Depth 1: every single face turn scored with the precomputed source map.
     let bestScore = Infinity;
     let bestAlg: string[] | null = null;
-    let bestState: CubeState | null = null;
-    for (const mv of cands) {
-      const next = this.state.clone();
-      if (!next.apply(mv)) continue;
-      const score = this.mismatch(observed, next).mismatches;
+    for (let c = 0; c < count; c++) {
+      const score = this.score(this.singleSrc[c], bestScore);
       if (score < bestScore) {
         bestScore = score;
-        bestAlg = [mv];
-        bestState = next;
+        bestAlg = [this.moveNames[c]];
+        if (bestScore === 0) break;
       }
     }
     // Depth 2 (fast turns / dropped frames).
     if (bestScore > tol) {
-      for (const a of cands) {
-        const mid = this.state.clone();
-        if (!mid.apply(a)) continue;
-        for (const b of cands) {
-          const next = mid.clone();
-          if (!next.apply(b)) continue;
-          const score = this.mismatch(observed, next).mismatches;
+      search: for (let a = 0; a < count; a++) {
+        const row = a * count;
+        for (let b = 0; b < count; b++) {
+          const score = this.score(this.pairSrc[row + b], bestScore);
           if (score < bestScore) {
             bestScore = score;
-            bestAlg = [a, b];
-            bestState = next;
+            bestAlg = [this.moveNames[a], this.moveNames[b]];
+            if (bestScore === 0) break search;
           }
-          if (bestScore === 0) break;
         }
-        if (bestScore === 0) break;
       }
     }
 
     // A turn must reduce the mismatches clearly (a hidden-face turn on a 3×3 can change as
     // few as 3 stickers, one of which may already have been misread) and end within noise.
-    const explained =
-      bestAlg !== null && bestState !== null && bestScore <= tol && current.mismatches - bestScore >= Math.max(2, this.n - 1);
-    if (explained && bestAlg && bestState) {
+    const explained = bestAlg !== null && bestScore <= tol && current.mismatches - bestScore >= Math.max(2, this.n - 1);
+    if (explained && bestAlg) {
       // The same candidate move must explain several consecutive frames before it is
       // sent, so a single noisy sample (motion blur, glare) can never fire a false turn.
       const key = bestAlg.join(" ");
@@ -448,7 +497,7 @@ export class VisionTracker {
       }
       if (this.stable >= this.stableFrames) {
         const accepted: MoveToken[] = bestAlg.map((move) => ({ move, t: Math.round(timeMs) }));
-        this.state = bestState;
+        for (const mv of bestAlg) this.state.apply(mv);
         for (const m of accepted) this.moves.push(m);
         this.lastKey = null;
         this.stable = 0;
@@ -918,7 +967,16 @@ export function autoAlignGuide(
   }
   const clampPts = (pts: Pt[]): Pt[] =>
     pts.map(([x, y]) => [Math.min(A / 2, Math.max(-A / 2, x)), Math.min(0.5, Math.max(-0.5, y))]);
+  /*
+   * Bounded effort: auto-fit runs on the phone while the camera is live, so the search has
+   * a hard evaluation budget. A well-framed cube locks in the first few dozen evaluations;
+   * otherwise the best pose found within budget is refined instead of blocking the UI.
+   */
+  const MAX_COARSE_EVALS = 1600;
+  let coarseEvals = 0;
+  const budgetLeft = () => coarseEvals < MAX_COARSE_EVALS;
   const evaluate = (pts: Pt[], fine: boolean) => {
+    if (!fine) coarseEvals++;
     const clamped = clampPts(pts);
     let minY = Infinity;
     let maxY = -Infinity;
@@ -927,9 +985,9 @@ export function autoAlignGuide(
       if (y > maxY) maxY = y;
     }
     const cubeH = Math.max(0.05, maxY - minY) * image.height;
-    const radius = fine
-      ? Math.max(1, Math.min(2, Math.round(cubeH * 0.012)))
-      : Math.max(1, Math.min(4, Math.round(cubeH * 0.02)));
+    // The coarse search only ranks poses: a 3×3 centre patch is enough (and ~9× cheaper
+    // than the old radius). The final pass keeps a slightly wider patch.
+    const radius = fine ? Math.max(1, Math.min(2, Math.round(cubeH * 0.012))) : 1;
     const samples = isoCellPoints(clamped, n).map(([x, y]) => sampleIsoRGB(image, x, y, A, radius));
     const sc = colourConsistency(samples, expectedColors);
     return { pts: clamped, score: sc.score, good: sc.good };
@@ -960,8 +1018,9 @@ export function autoAlignGuide(
     let cur = clampPose(seed);
     let curEval = evaluate(poseVertices(cur), false);
     const step = { ...steps };
-    for (let level = 0; level < 4; level++) {
-      for (let pass = 0; pass < 5; pass++) {
+    for (let level = 0; level < 3 && budgetLeft(); level++) {
+      for (let pass = 0; pass < 3; pass++) {
+        if (!budgetLeft()) break;
         let bestQ: Pose | null = null;
         let bestE = curEval;
         for (const key of keys) {
@@ -1023,13 +1082,14 @@ export function autoAlignGuide(
       ty: startGuide.dy,
     });
   }
-  for (const yaw of [-0.75, -0.6, -0.9, -0.45, -0.3]) {
-    for (const pitch of [0.5, 0.35, 0.68, 0.2, 0.85]) {
-      for (const roll of [0, 0.2, -0.2]) quick.push({ yaw, pitch, roll, f: baseF, p: baseP, tx: 0, ty: 0 });
+  for (const yaw of [-0.7, -0.85, -0.55, -0.4]) {
+    for (const pitch of [0.5, 0.36, 0.66]) {
+      for (const roll of [0, 0.18, -0.18]) quick.push({ yaw, pitch, roll, f: baseF, p: baseP, tx: 0, ty: 0 });
     }
   }
   let done = false;
   for (const seed of quick) {
+    if (!budgetLeft()) break;
     if (trySeed(seed)) {
       done = true;
       break;
@@ -1040,13 +1100,13 @@ export function autoAlignGuide(
      basins is far more reliable than hill-climbing one seed when the fast pass missed. */
   if (!done) {
     const grid: { q: Pose; score: number }[] = [];
-    const yaws = [-0.95, -0.8, -0.65, -0.5, -0.35];
-    const pitches = [0.2, 0.35, 0.5, 0.65, 0.8];
-    const rolls = [-0.18, 0, 0.18];
+    const yaws = [-0.9, -0.72, -0.54, -0.36];
+    const pitches = [0.24, 0.42, 0.6, 0.78];
+    const rolls = [-0.16, 0, 0.16];
     const maxF = Math.min(0.25, A / 2.7);
-    const fSeeds = [maxF * 0.64, maxF * 0.82, maxF];
-    const offsets = [-0.7, -0.35, 0, 0.35, 0.7];
-    for (const yaw of yaws) {
+    const fSeeds = [maxF * 0.7, maxF * 0.95];
+    const offsets = [-0.6, 0, 0.6];
+    scan: for (const yaw of yaws) {
       for (const pitch of pitches) {
         for (const roll of rolls) {
           for (const f of fSeeds) {
@@ -1054,6 +1114,7 @@ export function autoAlignGuide(
             const reachY = Math.max(0.01, 0.5 - 1.5 * f);
             for (const ox of offsets) {
               for (const oy of offsets) {
+                if (!budgetLeft()) break scan;
                 const q: Pose = { yaw, pitch, roll, f, p: baseP, tx: ox * reachX, ty: oy * reachY };
                 grid.push({ q, score: evaluate(poseVertices(q), false).score });
               }
@@ -1080,6 +1141,7 @@ export function autoAlignGuide(
       if (!near) picked.push(q);
     }
     for (const seed of picked) {
+      if (!budgetLeft()) break;
       if (trySeed(seed)) break;
     }
   }
@@ -1102,23 +1164,33 @@ export function autoAlignGuide(
     const palette = calibratePalette(n, faces, expected, raw);
     const classified = classifyFaceSamples(raw, palette);
     const quality = calibrationQuality(classified, expected, LIVE_FACES, n);
-    const samples = isoCellPoints(clamped, n).map(([x, y]) => sampleIsoRGB(image, x, y, A, 1));
-    const consistency = colourConsistency(samples, expectedColors).score;
+    // Reuse the very samples that were already read for the palette instead of sampling
+    // the same cells a second time with the slower iso-grid path.
+    const flat: (RGB | null)[] = [];
+    for (const f of LIVE_FACES) {
+      const cell = raw[f];
+      for (let i = 0; i < n * n; i++) flat.push(cell && cell[i] ? cell[i] : null);
+    }
+    const consistency = colourConsistency(flat, expectedColors).score;
     return { pts: clamped, quality, score: quality.matched + 0.5 * consistency, raw, palette, classified };
   };
   let cur = bestPts;
   let curEval = agreementEval(cur);
+  let agreementEvals = 1;
+  const MAX_AGREEMENT_EVALS = 340;
   if (dbg) console.log("[align] stage2 start", curEval.score.toFixed(3), JSON.stringify(curEval.quality));
-  for (const step of [0.04, 0.02, 0.01, 0.005, 0.0025, 0.0012]) {
-    for (let pass = 0; pass < 8; pass++) {
+  for (const step of [0.03, 0.015, 0.007, 0.003, 0.0015]) {
+    if (agreementEvals >= MAX_AGREEMENT_EVALS) break;
+    for (let pass = 0; pass < 5; pass++) {
       let improved = false;
-      for (let k = 0; k < cur.length * 2; k++) {
+      for (let k = 0; k < cur.length * 2 && agreementEvals < MAX_AGREEMENT_EVALS; k++) {
         const vi = k >> 1;
         const axis = k & 1;
         for (const dir of [1, -1]) {
           const cand: Pt[] = cur.map((p, i) =>
             i === vi ? [p[0] + (axis === 0 ? dir * step : 0), p[1] + (axis === 0 ? 0 : dir * step)] : p,
           );
+          agreementEvals++;
           const ev = agreementEval(cand);
           if (ev.score > curEval.score + 1e-4) {
             cur = ev.pts;
@@ -1128,7 +1200,7 @@ export function autoAlignGuide(
           }
         }
       }
-      if (!improved) break;
+      if (!improved || agreementEvals >= MAX_AGREEMENT_EVALS) break;
     }
   }
 

@@ -493,6 +493,231 @@
 }
 
 /* --------------------------------------------------------------------------
+   Hold-to-start (csTimer style) + manual time entry
+   -------------------------------------------------------------------------- */
+
+.timer-display:not(.readonly) {
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.timer-display.holding {
+  background: rgba(var(--accent-rgb), 0.055);
+}
+
+.timer-display.holding .timer-time {
+  opacity: 0.5;
+}
+
+.timer-display.ready {
+  background: rgba(var(--accent-rgb), 0.085);
+  box-shadow: inset 0 0 0 1.5px rgba(var(--accent-rgb), 0.48);
+}
+
+.timer-display.ready .timer-time {
+  color: var(--accent);
+  text-shadow: 0 0 42px rgba(var(--accent-rgb), 0.42);
+  opacity: 1;
+}
+
+.timer-display.ready .timer-label {
+  color: var(--accent);
+}
+
+.timer-display.inspection.holding {
+  background: rgba(251, 191, 36, 0.06);
+}
+
+.timer-display.inspection.ready {
+  background: rgba(251, 191, 36, 0.085);
+  box-shadow: inset 0 0 0 1.5px rgba(251, 191, 36, 0.5);
+}
+
+.timer-display.inspection.ready .timer-time {
+  color: var(--amber);
+  text-shadow: 0 0 42px rgba(251, 191, 36, 0.4);
+}
+
+.timer-display.inspection.ready .timer-label {
+  color: var(--amber);
+}
+
+.hold-progress {
+  position: absolute;
+  left: 50%;
+  bottom: 5px;
+  width: min(240px, 62%);
+  height: 4px;
+  transform: translateX(-50%);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.hold-progress i {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transform-origin: left center;
+  transform: scaleX(0);
+  animation: holdFill 0.3s linear forwards;
+}
+
+.timer-display.inspection .hold-progress i {
+  background: var(--amber);
+}
+
+@keyframes holdFill {
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.timer-sub.hold-holding {
+  color: var(--text-2);
+}
+
+.timer-sub.hold-ready {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.timer-display.inspection ~ .timer-sub.hold-ready {
+  color: var(--amber);
+}
+
+.btn.timer-primary {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: transform 0.08s ease, filter 0.12s ease, box-shadow 0.16s ease, background 0.16s ease;
+}
+
+.btn.timer-primary.holding {
+  filter: brightness(0.8);
+  transform: scale(0.975);
+}
+
+.btn.timer-primary.ready {
+  box-shadow:
+    0 0 0 2.5px rgba(var(--accent-rgb), 0.38),
+    0 14px 32px -10px rgba(var(--accent-rgb), 0.85);
+}
+
+.btn.timer-primary.go.ready {
+  box-shadow:
+    0 0 0 2.5px rgba(251, 191, 36, 0.4),
+    0 14px 32px -10px rgba(251, 191, 36, 0.85);
+}
+
+.manual-panel {
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.022);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  text-align: left;
+}
+
+.manual-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.manual-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.manual-title > svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.manual-title b {
+  display: block;
+  font-size: 13.5px;
+  color: var(--text-1);
+}
+
+.manual-title span {
+  display: block;
+  margin-top: 1px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.manual-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: end;
+}
+
+.manual-grid .segmented {
+  width: fit-content;
+}
+
+.manual-panel .input:disabled,
+.manual-panel .segmented button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.manual-warn {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(251, 191, 36, 0.3);
+  background: rgba(251, 191, 36, 0.09);
+  color: var(--amber);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.manual-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.manual-foot .fine-print {
+  flex: 1;
+  min-width: 200px;
+  margin: 0;
+}
+
+.manual-panel code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .manual-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* --------------------------------------------------------------------------
    Scramble card
    -------------------------------------------------------------------------- */
 
