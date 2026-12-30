@@ -1,4 +1,5 @@
 import type { DB, Session, Solve, VideoRecord } from "../../shared/types";
+import { localVideoMarker } from "./localVideo";
 
 const LOCAL_KEY = "turnlab.db.v1";
 
@@ -21,7 +22,13 @@ export function loadLocalDB(): DB {
 
 export function saveLocalDB(db: DB) {
   try {
-    localStorage.setItem(LOCAL_KEY, JSON.stringify(db));
+    // Local videos are stored in IndexedDB; persist a stable marker instead of a blob URL
+    // (blob URLs die with the page and cannot be restored after a reload).
+    const persistable: DB = {
+      ...db,
+      videos: db.videos.map((v) => (v.id.startsWith("local-") ? { ...v, url: localVideoMarker(v.id) } : v)),
+    };
+    localStorage.setItem(LOCAL_KEY, JSON.stringify(persistable));
   } catch {
     /* storage may be full or blocked */
   }

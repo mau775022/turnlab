@@ -5,7 +5,7 @@
   "type": "module",
   "description": "TurnLab — smart cube timer, live solve analysis and video lab for every WCA event.",
   "engines": {
-    "node": "22.x"
+    "node": "24.x"
   },
   "scripts": {
     "dev": "concurrently -k -n api,web -c magenta,cyan \"npm:dev:api\" \"npm:dev:web\"",

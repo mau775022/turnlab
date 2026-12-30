@@ -8,7 +8,7 @@
 import type { Face } from "../../shared/types";
 import { applyAlgToSolved } from "./cubeState";
 import { tokenizeAlg } from "./notation";
-import { autoAlignGuide, type CalibrationQuality, type LiveGuide, type RGB } from "./vision";
+import { autoAlignGuide, type CalibrationQuality, type CubeBox, type LiveGuide, type RGB } from "./vision";
 
 export interface AlignRequest {
   id: number;
@@ -20,6 +20,8 @@ export interface AlignRequest {
   scramble: string;
   aspect: number;
   start?: Partial<LiveGuide> | null;
+  /** Bounding box of the cube located in this frame, used to seed the pose search. */
+  hint?: CubeBox | null;
 }
 
 export interface AlignSuccess {
@@ -54,7 +56,7 @@ scope.onmessage = (ev: MessageEvent<AlignRequest>) => {
       data: new Uint8ClampedArray(req.buffer),
     } as unknown as ImageData;
     const expected = applyAlgToSolved(req.n, tokenizeAlg(req.scramble));
-    const aligned = autoAlignGuide(image, expected, req.n, req.aspect, req.start ?? null);
+    const aligned = autoAlignGuide(image, expected, req.n, req.aspect, req.start ?? null, req.hint ?? null);
     if (aligned) {
       result = {
         guide: aligned.guide,

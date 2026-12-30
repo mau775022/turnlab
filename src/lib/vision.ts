@@ -715,6 +715,264 @@ export function guideToCalibration(guide?: Partial<LiveGuide> | null, aspect = A
   return liveCameraCalibration(g.scale, g.dx, g.dy, aspect, g.rot, g.warp);
 }
 
+/* ------------------------------------------------------------------ */
+/* Live cube locator: moving bounding box that follows the cube       */
+/* ------------------------------------------------------------------ */
+
+/** Axis-aligned bounding box of the cube in the video frame (all values normalized 0..1). */
+export interface CubeBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export function boxCenter(box: CubeBox): [number, number] {
+  return [box.x + box.w / 2, box.y + box.h / 2];
+}
+
+/**
+ * Classifies one pixel as a plausible sticker and returns its colour family, or -1.
+ * Families: 0 white, 1 red, 2 orange, 3 yellow, 4 green, 5 blue, 6 purple/magenta.
+ * Vivid, bright colours and bright whites qualify; dark plastic, skin and wooden desk
+ * tones (low saturation) are rejected.
+ */
+function stickerFamily(r: number, g: number, b: number): number {
+  const max = r > g ? (r > b ? r : b) : g > b ? g : b;
+  if (max < 70) return -1;
+  const min = r < g ? (r < b ? r : b) : g < b ? g : b;
+  if (min >= 150 && max - min <= 48) return 0; // white sticker
+  const sat = (max - min) / max;
+  if (sat < 0.42 || max < 77) return -1;
+  const d = max - min;
+  let h: number;
+  if (max === r) h = ((g - b) / d) * 60;
+  else if (max === g) h = (2 + (b - r) / d) * 60;
+  else h = (4 + (r - g) / d) * 60;
+  if (h < 0) h += 360;
+  if (h < 18 || h >= 338) return 1;
+  if (h < 42) return 2;
+  if (h < 72) return 3;
+  if (h < 170) return 4;
+  if (h < 268) return 5;
+  return 6;
+}
+
+/**
+ * Finds the cube in a video frame using only colours: sticker-like pixels (vivid faces plus
+ * bright whites) are grouped into compact, colour-diverse blobs and the most cube-like one
+ * becomes a bounding box. Cheap enough to run on every sampled frame, so the on-screen box
+ * (and the sampling grid anchored to it) follows the cube while it is moved around.
+ */
+export function locateCubeBox(image: ImageData): CubeBox | null {
+  if (!image) return null;
+  const w = image.width;
+  const h = image.height;
+  if (w < 24 || h < 24) return null;
+  const data = image.data;
+  const cell = Math.max(4, Math.round(Math.min(w, h) / 30));
+  const cols = Math.ceil(w / cell);
+  const rows = Math.ceil(h / cell);
+  const total = cols * rows;
+  const votes = new Uint16Array(total);
+  const samples = new Uint16Array(total);
+  /** Per cell, qualifying samples of each colour family (7 families). */
+  const families = new Uint16Array(total * 7);
+  for (let y = 0; y < h; y += 2) {
+    const gy = Math.min(rows - 1, Math.floor(y / cell));
+    let i = (y * w) * 4;
+    for (let x = 0; x < w; x += 2, i += 8) {
+      const ci = gy * cols + Math.min(cols - 1, Math.floor(x / cell));
+      samples[ci]++;
+      const family = stickerFamily(data[i], data[i + 1], data[i + 2]);
+      if (family >= 0) {
+        votes[ci]++;
+        families[ci * 7 + family]++;
+      }
+    }
+  }
+  const active = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    if (samples[i] > 0 && votes[i] >= Math.max(2, Math.ceil(samples[i] * 0.3))) active[i] = 1;
+  }
+  // Dilate by one cell: the black plastic between neighbouring stickers must not split the
+  // cube into isolated single-sticker components.
+  const dilated = new Uint8Array(total);
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      if (!active[r * cols + c]) continue;
+      for (let dr = -1; dr <= 1; dr++) {
+        const rr = r + dr;
+        if (rr < 0 || rr >= rows) continue;
+        for (let dc = -1; dc <= 1; dc++) {
+          const cc = c + dc;
+          if (cc >= 0 && cc < cols) dilated[rr * cols + cc] = 1;
+        }
+      }
+    }
+  }
+
+  const seen = new Uint8Array(total);
+  const stack: number[] = [];
+  const colorVotes = new Uint32Array(7);
+  const minCells = Math.max(10, Math.round(total * 0.008));
+  let best: { score: number; x: number; y: number; w: number; h: number } | null = null;
+
+  for (let start = 0; start < total; start++) {
+    if (!dilated[start] || seen[start]) continue;
+    stack.length = 0;
+    stack.push(start);
+    seen[start] = 1;
+    let count = 0;
+    let minC = cols;
+    let maxC = -1;
+    let minR = rows;
+    let maxR = -1;
+    let sumX = 0;
+    let sumY = 0;
+    colorVotes.fill(0);
+    while (stack.length) {
+      const idx = stack.pop() as number;
+      const r = Math.floor(idx / cols);
+      const c = idx - r * cols;
+      if (active[idx]) {
+        count++;
+        sumX += c;
+        sumY += r;
+        if (c < minC) minC = c;
+        if (c > maxC) maxC = c;
+        if (r < minR) minR = r;
+        if (r > maxR) maxR = r;
+        const base = idx * 7;
+        for (let f = 0; f < 7; f++) colorVotes[f] += families[base + f];
+      }
+      if (c > 0) {
+        const j = idx - 1;
+        if (dilated[j] && !seen[j]) {
+          seen[j] = 1;
+          stack.push(j);
+        }
+      }
+      if (c + 1 < cols) {
+        const j = idx + 1;
+        if (dilated[j] && !seen[j]) {
+          seen[j] = 1;
+          stack.push(j);
+        }
+      }
+      if (r > 0) {
+        const j = idx - cols;
+        if (dilated[j] && !seen[j]) {
+          seen[j] = 1;
+          stack.push(j);
+        }
+      }
+      if (r + 1 < rows) {
+        const j = idx + cols;
+        if (dilated[j] && !seen[j]) {
+          seen[j] = 1;
+          stack.push(j);
+        }
+      }
+    }
+    if (count < minCells) continue;
+    const bw = maxC - minC + 1;
+    const bh = maxR - minR + 1;
+    const aspect = bw / bh;
+    if (bw < 3 || bh < 3 || aspect < 0.45 || aspect > 2.3) continue;
+    // Giant regions glued to the frame edges are scene background, not a held cube.
+    if (bw > cols * 0.92 && bh > rows * 0.92) continue;
+    const touches =
+      (minC <= 0 ? 1 : 0) + (maxC >= cols - 1 ? 1 : 0) + (minR <= 0 ? 1 : 0) + (maxR >= rows - 1 ? 1 : 0);
+    if (touches >= 2) continue;
+    if (count / total > 0.62) continue;
+    // A real cube shows several sticker colours at once; single-colour blobs are distractors.
+    let diversity = 0;
+    for (let f = 0; f < 7; f++) {
+      if (colorVotes[f] >= Math.max(3, count * 0.05)) diversity++;
+    }
+    if (diversity < 2) continue;
+    const fill = count / (bw * bh);
+    const fillScore = fill >= 0.5 ? 1 : 0.55 + 0.45 * (fill / 0.5);
+    const aspectScore = aspect >= 0.62 && aspect <= 1.6 ? 1 : 0.78;
+    const diversityScore = Math.min(1, 0.55 + 0.15 * diversity);
+    const cx = (sumX / count + 0.5) / cols;
+    const cy = (sumY / count + 0.5) / rows;
+    const centerScore = 1 - 0.22 * Math.min(1, Math.hypot(cx - 0.5, cy - 0.5));
+    const score = count * fillScore * aspectScore * diversityScore * centerScore * (touches === 0 ? 1 : 0.82);
+    if (!best || score > best.score) {
+      const x0 = Math.max(0, (minC * cell) / w);
+      const y0 = Math.max(0, (minR * cell) / h);
+      const x1 = Math.min(1, ((maxC + 1) * cell) / w);
+      const y1 = Math.min(1, ((maxR + 1) * cell) / h);
+      best = { score, x: x0, y: y0, w: Math.max(0.01, x1 - x0), h: Math.max(0.01, y1 - y0) };
+    }
+  }
+  return best ? { x: best.x, y: best.y, w: best.w, h: best.h } : null;
+}
+
+/** Exponential moving average used to keep the on-screen box steady between frames. */
+export function smoothCubeBox(prev: CubeBox | null, next: CubeBox | null, alpha = 0.42): CubeBox | null {
+  if (!next) return prev;
+  if (!prev) return next;
+  const a = Math.min(1, Math.max(0.05, alpha));
+  return {
+    x: prev.x + (next.x - prev.x) * a,
+    y: prev.y + (next.y - prev.y) * a,
+    w: prev.w + (next.w - prev.w) * a,
+    h: prev.h + (next.h - prev.h) * a,
+  };
+}
+
+/**
+ * Builds a default-shaped guide centred and scaled on a detected cube box. Used while the
+ * cube is being located so the sampling grid can sit on the cube without manual framing.
+ */
+export function guideForBox(box: CubeBox, aspect = ASPECT_REF): LiveGuide {
+  const A = Number.isFinite(aspect) && aspect > 0.2 ? Math.min(4, Math.max(0.2, aspect)) : ASPECT_REF;
+  const boxH = Math.max(0.02, box.h);
+  const boxW = Math.max(0.02, box.w * A);
+  // Default hexagon spans 0.7 (height) and 0.6062 (width) in scale units.
+  const scale = Math.min(LIVE_GUIDE_SCALE_MAX, Math.max(LIVE_GUIDE_SCALE_MIN, Math.min(boxH / 0.7, boxW / 0.6062)));
+  const [cx, cy] = boxCenter(box);
+  return clampLiveGuide({ scale, dx: (cx - 0.5) * A, dy: cy - 0.5, rot: 0, warp: null }, A);
+}
+
+/**
+ * Translates and uniformly rescales a calibrated guide so it follows the cube box relative
+ * to the anchor (the box/guide pair captured when calibration locked). Rotation and the
+ * fitted per-vertex warp are preserved.
+ */
+export function followGuide(anchor: LiveGuide, anchorBox: CubeBox, box: CubeBox, aspect = ASPECT_REF): LiveGuide {
+  const A = Number.isFinite(aspect) && aspect > 0.2 ? Math.min(4, Math.max(0.2, aspect)) : ASPECT_REF;
+  const anchorArea = Math.max(1e-5, anchorBox.w * anchorBox.h);
+  const area = Math.max(1e-5, box.w * box.h);
+  const ratio = Math.min(1.6, Math.max(0.625, Math.sqrt(area / anchorArea)));
+  const [acx, acy] = boxCenter(anchorBox);
+  const [cx, cy] = boxCenter(box);
+  return clampLiveGuide(
+    {
+      ...anchor,
+      scale: anchor.scale * ratio,
+      dx: anchor.dx + (cx - acx) * A,
+      dy: anchor.dy + (cy - acy),
+    },
+    A,
+  );
+}
+
+/** Linearly blends scale/position between two guides (rotation and warp stay untouched). */
+export function blendGuide(current: LiveGuide, target: LiveGuide, alpha: number): LiveGuide {
+  const a = Math.min(1, Math.max(0, alpha));
+  const mix = (from: number, to: number) => from + (to - from) * a;
+  return {
+    ...current,
+    scale: mix(current.scale, target.scale),
+    dx: mix(current.dx, target.dx),
+    dy: mix(current.dy, target.dy),
+  };
+}
+
 /** Maps a face cell (row, col) to its normalized position inside the video frame. */
 export function faceCellCenter(face: CalibrationFace, n: number, row: number, col: number): [number, number] {
   const u = (col + 0.5) / n;
@@ -955,6 +1213,7 @@ export function autoAlignGuide(
   n: number,
   aspect: number,
   start?: Partial<LiveGuide> | null,
+  hint?: CubeBox | null,
 ): AlignResult | null {
   if (!image || image.width < 32 || image.height < 32) return null;
   const A = image.width / image.height;
@@ -1070,7 +1329,32 @@ export function autoAlignGuide(
   /* Fast pass: the usual way to hold a cube in front of a phone (U, F and R visible). These
      seeds are cheap and usually lock in a few milliseconds; the global scan below only runs
      when the cube is off-centre, larger/smaller or held at an unusual angle. */
+
+  /* When the live cube locator found the cube's bounding box, seed the pose search at that
+     exact place and size: the user no longer has to keep the cube inside a fixed framing. */
   const quick: Pose[] = [];
+  if (hint && hint.w > 0.03 && hint.h > 0.03) {
+    const hx = (hint.x + hint.w / 2 - 0.5) * A;
+    const hy = hint.y + hint.h / 2 - 0.5;
+    const rolls = [0, 0.16, -0.16];
+    if (startGuide && Math.abs(startGuide.rot) > 0.02) rolls.unshift(startGuide.rot);
+    for (const yaw of [-0.7, -0.85, -0.55, -0.42, -1.0]) {
+      for (const pitch of [0.5, 0.38, 0.64]) {
+        for (const roll of rolls) {
+          // Solve the edge scale so the projected cube fills the height of the detected box.
+          const unit = poseVertices({ yaw, pitch, roll, f: 1, p: baseP, tx: 0, ty: 0 });
+          let minY = Infinity;
+          let maxY = -Infinity;
+          for (const [, y] of unit) {
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+          const f = Math.min(0.34, Math.max(0.06, hint.h / Math.max(0.2, maxY - minY)));
+          quick.push({ yaw, pitch, roll, f, p: baseP, tx: hx, ty: hy });
+        }
+      }
+    }
+  }
   if (startGuide) {
     quick.push({
       yaw: -0.7,
@@ -1082,9 +1366,11 @@ export function autoAlignGuide(
       ty: startGuide.dy,
     });
   }
-  for (const yaw of [-0.7, -0.85, -0.55, -0.4]) {
-    for (const pitch of [0.5, 0.36, 0.66]) {
-      for (const roll of [0, 0.18, -0.18]) quick.push({ yaw, pitch, roll, f: baseF, p: baseP, tx: 0, ty: 0 });
+  if (!hint) {
+    for (const yaw of [-0.7, -0.85, -0.55, -0.4]) {
+      for (const pitch of [0.5, 0.36, 0.66]) {
+        for (const roll of [0, 0.18, -0.18]) quick.push({ yaw, pitch, roll, f: baseF, p: baseP, tx: 0, ty: 0 });
+      }
     }
   }
   let done = false;

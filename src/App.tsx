@@ -26,6 +26,7 @@ import { useSettings } from "./hooks/useSettings";
 import { useSolver, type LocalSource } from "./hooks/useSolver";
 import { analyzeMoves } from "./lib/analysis";
 import { api, uploadVideo, type SystemInfo } from "./lib/api";
+import { saveLocalVideo } from "./lib/localVideo";
 import { getEvent } from "./lib/events";
 import { formatSolveTime, uid } from "./lib/format";
 import { generateScramble } from "./lib/scramble";
@@ -493,13 +494,28 @@ export default function App() {
   /* ------------------------------------------------------------------ */
   const handleUploadVideo = useCallback(
     async (file: File, meta: { event: EventId; duration: number }, onProgress: (f: number) => void): Promise<VideoRecord | null> => {
+      // Prefer the local backend when it is (or just became) reachable; otherwise — or if the
+      // upload fails mid-way — keep the video in this browser (IndexedDB) so Video Lab always
+      // works, including on the static Vercel deployment.
+      let serverUp = storeRef.current.online;
+      if (!serverUp) serverUp = await storeRef.current.checkServer();
+      if (serverUp) {
+        try {
+          const record = await uploadVideo(file, { event: meta.event, duration: meta.duration }, onProgress);
+          addVideo(record);
+          toast("success", "Video subido", record.name);
+          return record;
+        } catch {
+          toast("info", "Servidor no disponible", "Guardando el video en este navegador.");
+        }
+      }
       try {
-        const record = await uploadVideo(file, { event: meta.event, duration: meta.duration }, onProgress);
+        const record = await saveLocalVideo(file, meta, onProgress);
         addVideo(record);
-        toast("success", "Video subido", record.name);
+        toast("success", "Video guardado en este dispositivo", `${record.name} · disponible en este navegador`);
         return record;
       } catch (err) {
-        toast("error", "No se pudo subir el video", err instanceof Error ? err.message : String(err));
+        toast("error", "No se pudo guardar el video", err instanceof Error ? err.message : String(err));
         return null;
       }
     },

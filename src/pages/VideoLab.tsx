@@ -96,10 +96,6 @@ export function VideoLab({ videos, event, online, solves, onUpload, onUpdateVide
     async (files: FileList | File[]) => {
       const list = Array.from(files);
       for (const file of list) {
-        if (!online) {
-          toast("error", "Servidor no disponible", "Subir videos necesita el backend de TurnLab encendido (npm run dev o npm start).");
-          return;
-        }
         if (!/^video\//.test(file.type) && !/\.(mp4|mov|webm|m4v)$/i.test(file.name)) {
           toast("error", "Archivo no compatible", `${file.name} no parece un video MP4/WebM/MOV.`);
           continue;
@@ -113,7 +109,7 @@ export function VideoLab({ videos, event, online, solves, onUpload, onUpdateVide
         if (record) setSelectedId(record.id);
       }
     },
-    [online, uploadEvent, onUpload, toast],
+    [uploadEvent, onUpload, toast],
   );
 
   return (
@@ -149,7 +145,10 @@ export function VideoLab({ videos, event, online, solves, onUpload, onUpdateVide
           </div>
           <div className="upload-text">
             <b>{uploading ? `Subiendo ${uploading.name}…` : "Arrastra tu video aquí o pulsa para elegirlo"}</b>
-            <span>MP4 (H.264), WebM o MOV · hasta ~600 MB · se guarda en este equipo</span>
+            <span>
+              MP4 (H.264), WebM o MOV · hasta ~600 MB ·{" "}
+              {online ? "se guarda en el servidor local de este equipo" : "se guarda en este navegador (sin servidor)"}
+            </span>
           </div>
           {uploading ? (
             <div className="upload-progress">
@@ -171,7 +170,7 @@ export function VideoLab({ videos, event, online, solves, onUpload, onUpdateVide
                   ))}
                 </select>
               </label>
-              <button className="btn primary" onClick={() => inputRef.current?.click()} disabled={!online}>
+              <button className="btn primary" onClick={() => inputRef.current?.click()} disabled={Boolean(uploading)}>
                 <Upload size={15} /> Elegir video
               </button>
             </div>
@@ -187,7 +186,11 @@ export function VideoLab({ videos, event, online, solves, onUpload, onUpdateVide
               e.target.value = "";
             }}
           />
-          {!online && <div className="inline-warn">El servidor local no responde: no se pueden subir videos nuevos en modo offline.</div>}
+          {!online && (
+            <div className="inline-note">
+              <Film size={14} /> Sin servidor local: los videos se guardan en este navegador (IndexedDB) y siguen disponibles aquí al recargar.
+            </div>
+          )}
         </section>
 
         <section className="card video-library">

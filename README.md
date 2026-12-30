@@ -3,7 +3,7 @@
 Timer y análisis de solves en vivo para todos los eventos WCA, con laboratorio de vídeo, cubo inteligente por Bluetooth/USB y **cámara móvil como sensor de giros en tiempo real**.
 
 ## Requisitos
-- Node.js 20.19+ o 22.12+
+- Node.js 24 LTS (versión fijada en `package.json` → `engines`, `.nvmrc` y `package-lock.json`; Vercel la respeta al desplegar)
 - npm
 
 ## Instalar y ejecutar en local
@@ -28,6 +28,7 @@ El proyecto se despliega como sitio estático de Vite (`npm run build` → `dist
 
 - En Vercel, importa el repositorio y deja el preset **Vite** (o usa el `vercel.json` incluido).
 - Los datos de sesiones/solves usan el backend local si existe; en Vercel se guardan en `localStorage` del navegador.
+- Los vídeos de **Video Lab** se suben al backend local cuando está disponible; si no hay servidor (Vercel u offline) se guardan en el propio navegador (IndexedDB) y siguen disponibles al recargar. El estado del backend se reintenta periódicamente, así que un corte puntual no deja la app bloqueada en modo offline.
 - Las salas en directo detectan automáticamente si no hay backend y usan un **relay seguro en la nube** (MQTT sobre WSS con dos servidores públicos de respaldo: EMQX y HiveMQ). Así la laptop y el móvil pueden estar en redes distintas o con datos móviles, sin configurar nada.
 - La cámara del móvil funciona en Vercel porque el sitio se sirve por HTTPS.
 
@@ -36,14 +37,14 @@ El proyecto se despliega como sitio estático de Vite (`npm run build` → `dist
 1. **Laptop:** abre TurnLab desplegado, entra en **Conectar → Puente ordenador ↔ móvil**, elige **Soy la fuente**, escribe un código de sala (o genera uno) y pulsa **Conectar ordenador**.
 2. **Invitar al móvil:** al conectar como fuente aparece un **código QR** y los botones **Enlace cámara** / **Enlace espectador**. Escanea el QR con el móvil (o comparte el enlace); el móvil entra directamente en la sala con el rol correcto.
 3. **Móvil:** espera a que el botón **Activar cámara** se habilite (la sala tarda un par de segundos en conectar) y pulsa; acepta el permiso. Verás la vista previa con la guía de las caras U/F/R y el indicador de si el ordenador está viendo la cámara.
-4. **Encajar el recuadro:** con la cámara activa, **arrastra sobre la imagen** para mover la guía de tres caras y usa el deslizador **Recuadro del cubo** para cambiar su tamaño hasta que encaje con el cubo real (U arriba, F a la izquierda, R a la derecha). El ajuste se guarda en ese móvil. Se puede ajustar mientras la cámara está lista o calibrando; una vez que está detectando giros queda bloqueado (pulsa **Reiniciar seguimiento** para volver a ajustarlo).
+4. **Encuadre libre:** no hace falta colocar el cubo en un punto fijo. El escáner localiza el cubo por color en cada fotograma y dibuja un **recuadro móvil** (con esquinas resaltadas) que lo sigue mientras lo mueves, lo acercas o lo alejas; la guía de las caras U/F/R y el muestreo de pegatinas se desplazan y escalan con ese recuadro. Si quieres afinar a mano, **arrastra sobre la imagen** y usa el deslizador **Recuadro del cubo** (U arriba, F a la izquierda, R a la derecha); el ajuste se guarda en ese móvil. Pulsa **Reiniciar seguimiento** para reiniciar la localización y la calibración.
 5. **Laptop:** ve a **Solve** y mantén pulsado Espacio (o el reloj) hasta que se llene la barra y suelta para arrancar (estilo csTimer). El scramble viaja automáticamente al móvil; el móvil calibra los colores y empieza a analizar el cubo. Mientras tanto, en el móvil el escáner va coloreando las pegatinas reconocidas y muestra un destello con cada giro detectado.
 6. Cada giro detectado se envía a la laptop y aparece en tiempo real en el **timer**, el **cubo 3D**, el **net 2D**, la tarjeta de **Cámara móvil** con vista previa y el **registro de movimientos**. Al completar el cubo, el timer se detiene solo, como con un smart cube. La vista previa del móvil se envía a baja resolución y sin acumular fotogramas antiguos para que no se atasque.
 7. Los espectadores que entren con el enlace o el código de sala ven el timer, el cubo y los giros en directo.
 8. Si la red se corta un momento (WiFi/datos móviles), la cámara del móvil sigue activa y la sala se reconecta sola; el estado del sensor se vuelve a anunciar a la laptop.
 
 ### Consejos y límites de la visión
-- Detección visual **experimental para 3×3**, con las caras **U (superior), F (frontal) y R (derecha)** visibles y el cubo encajado dentro del recuadro de la guía (arrástralo y redimensiónalo hasta que coincida).
+- Detección visual **experimental para 3×3**, con las caras **U (superior), F (frontal) y R (derecha)** visibles. El cubo puede moverse por el encuadre: un recuadro móvil lo sigue y la guía se adapta a su posición y tamaño (el auto-ajuste en segundo plano termina de encajar la perspectiva).
 - Buena iluminación, sin tapar pegatinas con los dedos y sin mover la cámara durante el solve.
 - Si el seguimiento se pierde o la calibración no reconoce el scramble, recoloca el cubo mezclado y pulsa **Reiniciar seguimiento** en el móvil. **Recalibrar colores** vuelve a calibrar con el estado actual del cubo.
 - Para el analizador de vídeos (2×2, 3×3 y 3×3 OH) sigue disponible la calibración manual con regiones ajustables en **Video Lab**.
@@ -55,7 +56,7 @@ El proyecto se despliega como sitio estático de Vite (`npm run build` → `dist
 - **Registro manual de tiempos** desde el timer (botón *Tiempo manual*): acepta `12.34`, `1:02.50` o solo dígitos (`12345` = 123.45 s), penalización y movimientos opcionales, y lo guarda en la sesión y evento activos con el scramble actual.
 - **Cubo inteligente** por Web Bluetooth (GAN, MoYu AI/Weilong, QiYi/X-Man, GoCube, Giiker…), **USB directo** por Web Serial y **puente serie** del servidor local. Los giros hechos con el cubo desconectado del timer (en reposo o en inspección) se conservan al volver a **Solve**, igual que el estado resuelto tras terminar un solve.
 - **Sesiones** con estadísticas, historial, importación/exportación y almacenamiento local o en el backend Node.
-- **Video Lab** para subir, marcar, analizar y guardar solves desde vídeo.
+- **Video Lab** para subir, marcar, analizar y guardar solves desde vídeo, con almacenamiento local en el navegador (IndexedDB) cuando no hay backend.
 
 ## Pruebas
 ```bash

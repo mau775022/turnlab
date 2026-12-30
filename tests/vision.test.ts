@@ -13,9 +13,14 @@ import {
   clampLiveGuide,
   classifyFaceSamples,
   defaultCalibration,
+  followGuide,
+  guideForBox,
   guideToCalibration,
   liveCameraCalibration,
+  locateCubeBox,
+  smoothCubeBox,
   type CalibrationQuality,
+  type CubeBox,
   type FaceRawSamples,
   type RGB,
 } from "../src/lib/vision";
@@ -375,5 +380,114 @@ describe("VisionTracker", () => {
     }
     expect(moves).toBe(0);
     expect(lost).toBe(true);
+  });
+});
+
+/** Paints a synthetic camera frame: dark desk plus a 3-face cube made of coloured stickers. */
+function paintCubeFrame(w: number, h: number, box: CubeBox | null, background = 28): ImageData {
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < data.length; i += 4) {
+    data[i] = background;
+    data[i + 1] = background + 4;
+    data[i + 2] = background + 10;
+    data[i + 3] = 255;
+  }
+  if (box) {
+    const colours: [number, number, number][] = [
+      [240, 240, 236],
+      [226, 44, 44],
+      [242, 132, 26],
+      [242, 212, 44],
+      [44, 186, 78],
+      [44, 86, 226],
+    ];
+    const x0 = Math.round(box.x * w);
+    const y0 = Math.round(box.y * h);
+    const bw = Math.round(box.w * w);
+    const bh = Math.round(box.h * h);
+    const n = 3;
+    const cw = bw / n;
+    const ch = bh / n;
+    for (let r = 0; r < n; r++) {
+      for (let c = 0; c < n; c++) {
+        const col = colours[(r * n + c) % colours.length];
+        const px0 = Math.round(x0 + c * cw + cw * 0.12);
+        const px1 = Math.round(x0 + (c + 1) * cw - cw * 0.12);
+        const py0 = Math.round(y0 + r * ch + ch * 0.12);
+        const py1 = Math.round(y0 + (r + 1) * ch - ch * 0.12);
+        for (let y = py0; y < py1; y++) {
+          for (let x = px0; x < px1; x++) {
+            const i = (y * w + x) * 4;
+            data[i] = col[0];
+            data[i + 1] = col[1];
+            data[i + 2] = col[2];
+            data[i + 3] = 255;
+          }
+        }
+      }
+    }
+  }
+  return { data, width: w, height: h } as ImageData;
+}
+
+describe("live cube bounding box", () => {
+  it("locates a cube wherever it sits in the frame", () => {
+    const w = 240;
+    const h = 135;
+    for (const target of [
+      { x: 0.08, y: 0.1, w: 0.32, h: 0.62 },
+      { x: 0.36, y: 0.22, w: 0.3, h: 0.5 },
+      { x: 0.6, y: 0.28, w: 0.3, h: 0.52 },
+    ]) {
+      const box = locateCubeBox(paintCubeFrame(w, h, target));
+      expect(box).not.toBeNull();
+      const cx = box!.x + box!.w / 2;
+      const cy = box!.y + box!.h / 2;
+      expect(Math.abs(cx - (target.x + target.w / 2))).toBeLessThan(0.06);
+      expect(Math.abs(cy - (target.y + target.h / 2))).toBeLessThan(0.06);
+      expect(Math.abs(box!.w - target.w)).toBeLessThan(0.09);
+      expect(Math.abs(box!.h - target.h)).toBeLessThan(0.09);
+    }
+  });
+
+  it("returns null on an empty scene and ignores single-colour distractors", () => {
+    expect(locateCubeBox(paintCubeFrame(200, 120, null))).toBeNull();
+    const w = 240;
+    const h = 135;
+    const frame = paintCubeFrame(w, h, null);
+    // Solid red patch (a cup / shirt): only one colour family, not a cube.
+    for (let y = 20; y < 110; y++) {
+      for (let x = 60; x < 180; x++) {
+        const i = (y * w + x) * 4;
+        frame.data[i] = 220;
+        frame.data[i + 1] = 30;
+        frame.data[i + 2] = 30;
+      }
+    }
+    expect(locateCubeBox(frame)).toBeNull();
+  });
+
+  it("smooths the box and follows the cube relative to the calibration anchor", () => {
+    const a: CubeBox = { x: 0.1, y: 0.2, w: 0.3, h: 0.4 };
+    const b: CubeBox = { x: 0.5, y: 0.2, w: 0.3, h: 0.4 };
+    const first = smoothCubeBox(null, a);
+    expect(first).toEqual(a);
+    const mid = smoothCubeBox(a, b, 0.5)!;
+    expect(mid.x).toBeCloseTo(0.3, 5);
+    expect(smoothCubeBox(a, null)).toEqual(a);
+
+    const aspect = 16 / 9;
+    const anchorGuide = guideForBox(a, aspect);
+    expect(anchorGuide.dx).toBeCloseTo((0.25 - 0.5) * aspect, 3);
+    expect(anchorGuide.dy).toBeCloseTo(0.4 - 0.5, 3);
+    expect(anchorGuide.scale).toBeCloseTo(0.4 / 0.7, 3);
+
+    // Moving right by 0.3 keeps the size and shifts dx by 0.3 * aspect (guides round to 1e-4).
+    const moved = followGuide(anchorGuide, a, { ...a, x: a.x + 0.3 }, aspect);
+    expect(moved.dx - anchorGuide.dx).toBeCloseTo(0.3 * aspect, 3);
+    expect(moved.scale).toBeCloseTo(anchorGuide.scale, 3);
+    // Doubling the area scales the guide by sqrt(2), clamped to the safe range.
+    const bigger = followGuide(anchorGuide, a, { ...a, w: a.w * 1.3, h: a.h * 1.3 }, aspect);
+    expect(bigger.scale / anchorGuide.scale).toBeCloseTo(1.3, 3);
   });
 });

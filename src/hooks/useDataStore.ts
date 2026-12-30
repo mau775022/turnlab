@@ -2,8 +2,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { DB, EventId, Session, Solve, VideoRecord } from "../../shared/types";
 import { api, loadLocalDB, saveLocalDB, type SystemInfo } from "../lib/api";
 import { uid } from "../lib/format";
+import { hydrateLocalVideos, isLocalVideoId, removeLocalVideoBlob } from "../lib/localVideo";
 
 const EMPTY: DB = { sessions: [], solves: [], videos: [] };
+
+/** Merges locally stored videos (IndexedDB) with the server's video list, newest first. */
+function mergeLocalVideos(remote: VideoRecord[], localVideos: VideoRecord[]): VideoRecord[] {
+  const seen = new Set(remote.map((v) => v.id));
+  const merged = [...remote, ...localVideos.filter((v) => !seen.has(v.id))];
+  return merged.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+}
 
 /**
  * Central data store. Talks to the TurnLab API and transparently falls back to
@@ -14,6 +22,8 @@ export function useDataStore() {
   const dbRef = useRef<DB>(EMPTY);
   const [ready, setReady] = useState(false);
   const [online, setOnline] = useState(true);
+  const onlineRef = useRef(online);
+  onlineRef.current = online;
   const [serverInfo, setServerInfo] = useState<SystemInfo | null>(null);
 
   const apply = useCallback((updater: DB | ((prev: DB) => DB)) => {
@@ -23,47 +33,101 @@ export function useDataStore() {
     saveLocalDB(next);
   }, []);
 
+  /** Probes the local backend; also used to recover from transient disconnects. */
+  const checkServer = useCallback(async (): Promise<boolean> => {
+    try {
+      const info = await api.system();
+      setServerInfo(info);
+      setOnline(true);
+      return true;
+    } catch {
+      setOnline(false);
+      return false;
+    }
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      let nextDb: DB = loadLocalDB();
+      let reachable = false;
       try {
         const remote = await api.getDb();
-        if (cancelled) return;
         // Push solves/sessions created while offline up to the server.
         const local = loadLocalDB();
         const remoteSessionIds = new Set(remote.sessions.map((s) => s.id));
         const remoteSolveIds = new Set(remote.solves.map((s) => s.id));
         const missingSessions = local.sessions.filter((s) => !remoteSessionIds.has(s.id));
         const missingSolves = local.solves.filter((s) => !remoteSolveIds.has(s.id));
+        let merged = remote;
         if ((missingSessions.length > 0 || missingSolves.length > 0) && local.solves.length + local.sessions.length > 0) {
           try {
-            const merged = await api.importDb({ sessions: missingSessions, solves: missingSolves });
-            if (!cancelled) apply(merged);
+            merged = await api.importDb({ sessions: missingSessions, solves: missingSolves });
           } catch {
-            if (!cancelled) apply(remote);
+            merged = remote;
           }
-        } else {
-          apply(remote);
         }
-        setOnline(true);
+        // Videos saved in this browser (no backend) must survive a server-backed reload.
+        nextDb = { ...merged, videos: mergeLocalVideos(merged.videos, local.videos.filter((v) => isLocalVideoId(v.id))) };
+        reachable = true;
       } catch {
-        if (cancelled) return;
-        apply(loadLocalDB());
-        setOnline(false);
-      } finally {
-        if (!cancelled) setReady(true);
+        nextDb = loadLocalDB();
       }
+      const resolved = await hydrateLocalVideos(nextDb.videos);
+      if (cancelled) return;
+      apply({ ...nextDb, videos: resolved });
+      setOnline(reachable);
+      setReady(true);
+      if (reachable) void checkServer();
     })();
-    api
-      .system()
-      .then((info) => {
-        if (!cancelled) setServerInfo(info);
-      })
-      .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [apply]);
+  }, [apply, checkServer]);
+
+  /*
+   * Keep the backend status fresh. Previously a single failed request (or a reload while
+   * the server was still starting) left `online` false forever, so Video Lab kept saying
+   * "el servidor local no responde" even after the backend was back.
+   */
+  useEffect(() => {
+    let cancelled = false;
+    let timer = 0;
+    let failures = 0;
+    const schedule = (ms: number) => {
+      window.clearTimeout(timer);
+      if (!cancelled) timer = window.setTimeout(tick, ms);
+    };
+    const tick = () => {
+      if (cancelled) return;
+      if (document.hidden) {
+        schedule(8000);
+        return;
+      }
+      void checkServer().then((up) => {
+        failures = up ? 0 : failures + 1;
+        // Back off while the backend stays unreachable (static Vercel deploy), but keep probing.
+        const next = up ? 20000 : Math.min(90000, 10000 * 2 ** Math.min(4, failures - 1));
+        schedule(next);
+      });
+    };
+    schedule(6000);
+    const onWake = () => {
+      if (!document.hidden) {
+        window.clearTimeout(timer);
+        failures = 0;
+        tick();
+      }
+    };
+    window.addEventListener("online", onWake);
+    document.addEventListener("visibilitychange", onWake);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      window.removeEventListener("online", onWake);
+      document.removeEventListener("visibilitychange", onWake);
+    };
+  }, [checkServer]);
 
   const createSession = useCallback(
     async (input: { name: string; event: EventId }): Promise<Session> => {
@@ -189,7 +253,11 @@ export function useDataStore() {
   const deleteVideo = useCallback(
     async (id: string) => {
       apply((d) => ({ ...d, videos: d.videos.filter((v) => v.id !== id) }));
-      if (id.startsWith("local-")) return;
+      if (id.startsWith("local-")) {
+        // Locally stored video (IndexedDB): drop its blob too.
+        void removeLocalVideoBlob(id);
+        return;
+      }
       try {
         await api.deleteVideo(id);
       } catch {
@@ -228,6 +296,7 @@ export function useDataStore() {
     ready,
     online,
     serverInfo,
+    checkServer,
     createSession,
     updateSession,
     deleteSession,

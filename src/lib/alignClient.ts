@@ -1,7 +1,7 @@
 import { applyAlgToSolved } from "./cubeState";
 import { tokenizeAlg } from "./notation";
 import type { AlignResponse, AlignSuccess } from "./alignWorker";
-import { autoAlignGuide, type LiveGuide } from "./vision";
+import { autoAlignGuide, type CubeBox, type LiveGuide } from "./vision";
 
 export type AlignWorkerResult = AlignSuccess | null;
 
@@ -74,12 +74,13 @@ export class AutoAligner {
     scramble: string,
     aspect: number,
     start?: Partial<LiveGuide> | null,
+    hint?: CubeBox | null,
   ): Promise<AlignWorkerResult> {
     const worker = this.ensureWorker();
     if (!worker) {
       // Fallback: run the bounded search inline.
       const expected = applyAlgToSolved(n, tokenizeAlg(scramble));
-      const aligned = autoAlignGuide(image, expected, n, aspect, start ?? null);
+      const aligned = autoAlignGuide(image, expected, n, aspect, start ?? null, hint ?? null);
       return Promise.resolve(
         aligned
           ? {
@@ -101,7 +102,7 @@ export class AutoAligner {
       this.pending = { id, resolve };
       try {
         const buffer = image.data.buffer as ArrayBuffer;
-        const message = { id, width: image.width, height: image.height, buffer, n, scramble, aspect, start: start ?? null };
+        const message = { id, width: image.width, height: image.height, buffer, n, scramble, aspect, start: start ?? null, hint: hint ?? null };
         worker.postMessage(message, [buffer]);
       } catch {
         this.failPending();
