@@ -294,6 +294,8 @@ export interface TrackerStep {
   lost: boolean;
   matched: boolean;
   mismatch: number;
+  /** True when the tracked cube state is fully solved after this frame. */
+  solved: boolean;
   /** Diagnostic: best candidate residual found for this frame (undefined when skipped). */
   best?: number;
 }
@@ -393,9 +395,13 @@ export class VisionTracker {
     this.baseline = Math.max(0, Math.min(6, Math.round(Number.isFinite(mismatches) ? mismatches : 0)));
   }
 
-  /** Mismatches still attributed to noise: base tolerance plus the observed baseline. */
+  /**
+   * Mismatches still attributed to noise: base tolerance plus the observed baseline. The
+   * margin over the baseline is kept small (2) so steady misreads do not swallow real
+   * turns on hidden faces, which on a 3×3 can change as few as 3 visible stickers.
+   */
   private effectiveTolerance(): number {
-    return Math.min(8, this.n * this.n, Math.max(this.tolerance, this.baseline + 4));
+    return Math.min(8, this.n * this.n, Math.max(this.tolerance, this.baseline + 2));
   }
 
   /** Loads the observed colours into the reusable buffer and counts known/mismatched cells. */
@@ -437,14 +443,35 @@ export class VisionTracker {
     return mm;
   }
 
-  /** Processes one sampled frame. Returns accepted moves (0, 1 or 2) and diagnostics. */
+  /**
+   * Scores three turns applied in order (a, then b, then c): `new[dest] = old[permA[permB[permC[dest]]]]`.
+   * Avoids allocating a full map for the 5 832 triples and stops as soon as the current
+   * best cutoff is reached.
+   */
+  private scoreTriple(permA: Int32Array, permB: Int32Array, permC: Int32Array, cutoff: number): number {
+    const f = this.state.f;
+    const obs = this.obs;
+    const cells = this.cells;
+    let mm = 0;
+    for (let j = 0; j < obs.length; j++) {
+      const o = obs[j];
+      if (o >= 0 && f[permA[permB[permC[cells[j]]]]] !== o) {
+        mm++;
+        if (mm >= cutoff) break;
+      }
+    }
+    return mm;
+  }
+
+  /** Processes one sampled frame. Returns accepted moves (0–3) and diagnostics. */
   process(observed: Partial<Record<Face, number[]>>, timeMs: number): TrackerStep {
     const totalCells = this.cells.length;
     const current = this.readObserved(observed);
+    const solvedNow = () => this.state.isSolved();
     // Cells that cannot be classified confidently (glare, fingers, blur) are ignored; if
     // most of the cube is unreadable the frame is skipped without declaring it lost.
     if (current.known < totalCells - Math.max(3, Math.floor(totalCells * 0.35))) {
-      return { moves: [], lost: this.lost, matched: false, mismatch: current.mismatches };
+      return { moves: [], lost: this.lost, matched: false, mismatch: current.mismatches, solved: solvedNow() };
     }
     // Identical frame: nothing to explain and no candidate can improve on it.
     if (current.mismatches === 0) {
@@ -452,7 +479,7 @@ export class VisionTracker {
       this.lostFrames = 0;
       this.lastKey = null;
       this.stable = 0;
-      return { moves: [], lost: false, matched: true, mismatch: 0 };
+      return { moves: [], lost: false, matched: true, mismatch: 0, solved: solvedNow() };
     }
 
     const tol = this.effectiveTolerance();
@@ -460,6 +487,7 @@ export class VisionTracker {
     // Depth 1: every single face turn scored with the precomputed source map.
     let bestScore = Infinity;
     let bestAlg: string[] | null = null;
+    let depth = 1;
     for (let c = 0; c < count; c++) {
       const score = this.score(this.singleSrc[c], bestScore);
       if (score < bestScore) {
@@ -470,6 +498,7 @@ export class VisionTracker {
     }
     // Depth 2 (fast turns / dropped frames).
     if (bestScore > tol) {
+      depth = 2;
       search: for (let a = 0; a < count; a++) {
         const row = a * count;
         for (let b = 0; b < count; b++) {
@@ -482,10 +511,31 @@ export class VisionTracker {
         }
       }
     }
+    // Depth 3: three turns between samples (dropped frames on a phone, very fast sequence).
+    // Only reached when no single or pair fits, and it must explain the frame clearly more
+    // (see minGain below) to offset the larger search space.
+    if (bestScore > tol) {
+      search3: for (let a = 0; a < count; a++) {
+        const permA = this.perms[a];
+        for (let b = 0; b < count; b++) {
+          const permB = this.perms[b];
+          for (let c = 0; c < count; c++) {
+            const score = this.scoreTriple(permA, permB, this.perms[c], bestScore);
+            if (score < bestScore) {
+              bestScore = score;
+              bestAlg = [this.moveNames[a], this.moveNames[b], this.moveNames[c]];
+              depth = 3;
+              if (bestScore === 0) break search3;
+            }
+          }
+        }
+      }
+    }
 
     // A turn must reduce the mismatches clearly (a hidden-face turn on a 3×3 can change as
     // few as 3 stickers, one of which may already have been misread) and end within noise.
-    const explained = bestAlg !== null && bestScore <= tol && current.mismatches - bestScore >= Math.max(2, this.n - 1);
+    const minGain = depth === 3 ? Math.max(3, this.n) : Math.max(2, this.n - 1);
+    const explained = bestAlg !== null && bestScore <= tol && current.mismatches - bestScore >= minGain;
     if (explained && bestAlg) {
       // The same candidate move must explain several consecutive frames before it is
       // sent, so a single noisy sample (motion blur, glare) can never fire a false turn.
@@ -496,16 +546,17 @@ export class VisionTracker {
         this.stable = 1;
       }
       if (this.stable >= this.stableFrames) {
-        const accepted: MoveToken[] = bestAlg.map((move) => ({ move, t: Math.round(timeMs) }));
+        const confidence = Math.round(Math.max(0, Math.min(1, 1 - bestScore / Math.max(1, current.known))) * 100) / 100;
+        const accepted: MoveToken[] = bestAlg.map((move) => ({ move, t: Math.round(timeMs), confidence }));
         for (const mv of bestAlg) this.state.apply(mv);
         for (const m of accepted) this.moves.push(m);
         this.lastKey = null;
         this.stable = 0;
         this.lostFrames = 0;
         this.lost = false;
-        return { moves: accepted, lost: false, matched: true, mismatch: bestScore };
+        return { moves: accepted, lost: false, matched: true, mismatch: bestScore, solved: solvedNow(), best: bestScore };
       }
-      return { moves: [], lost: this.lost, matched: false, mismatch: current.mismatches };
+      return { moves: [], lost: this.lost, matched: false, mismatch: current.mismatches, solved: solvedNow(), best: bestScore };
     }
 
     // No candidate explains the frame. Within the noise tolerance the cube is still in the
@@ -516,7 +567,7 @@ export class VisionTracker {
       this.lostFrames = 0;
       this.lastKey = null;
       this.stable = 0;
-      return { moves: [], lost: false, matched: true, mismatch: current.mismatches };
+      return { moves: [], lost: false, matched: true, mismatch: current.mismatches, solved: solvedNow(), best: bestScore };
     }
 
     // The visible colours changed and no face turn explains them: camera cut, rotation,
@@ -525,7 +576,7 @@ export class VisionTracker {
     this.stable = 0;
     this.lostFrames++;
     if (this.lostFrames >= 4) this.lost = true;
-    return { moves: [], lost: this.lost, matched: false, mismatch: current.mismatches, best: bestScore };
+    return { moves: [], lost: this.lost, matched: false, mismatch: current.mismatches, solved: solvedNow(), best: bestScore };
   }
 }
 
@@ -959,6 +1010,48 @@ export function followGuide(anchor: LiveGuide, anchorBox: CubeBox, box: CubeBox,
     },
     A,
   );
+}
+
+/**
+ * Bounding box (normalized 0..1) of all calibrated face quads. It approximates where the
+ * cube was when the user marked the faces, so it can serve as the anchor for
+ * `followCalibration` in frames where the cube sits somewhere else.
+ */
+export function calibrationBox(faces: CalibrationFace[]): CubeBox | null {
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const f of faces) {
+    for (const [x, y] of f.quad || []) {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      if (x < x0) x0 = x;
+      if (y < y0) y0 = y;
+      if (x > x1) x1 = x;
+      if (y > y1) y1 = y;
+    }
+  }
+  if (!Number.isFinite(x0) || !Number.isFinite(y0) || x1 <= x0 || y1 <= y0) return null;
+  return { x: Math.max(0, x0), y: Math.max(0, y0), w: Math.min(1, x1) - Math.max(0, x0), h: Math.min(1, y1) - Math.max(0, y0) };
+}
+
+/**
+ * Moves and uniformly rescales a set of calibrated face quads so they follow the cube from
+ * the anchor box (the frame where the user calibrated the faces) to the box located in
+ * another frame. Works for any calibration layout, including the Video Lab 4-corner marks.
+ */
+export function followCalibration(faces: CalibrationFace[], anchorBox: CubeBox, box: CubeBox): CalibrationFace[] {
+  const anchorArea = Math.max(1e-5, anchorBox.w * anchorBox.h);
+  const area = Math.max(1e-5, box.w * box.h);
+  const ratio = Math.min(1.6, Math.max(0.625, Math.sqrt(area / anchorArea)));
+  const [acx, acy] = boxCenter(anchorBox);
+  const [cx, cy] = boxCenter(box);
+  // Quads may poke slightly outside the frame; sampling simply ignores out-of-bounds pixels.
+  const bound = (v: number) => Math.min(1.25, Math.max(-0.25, v));
+  return faces.map((f) => ({
+    face: f.face,
+    quad: f.quad.map(([x, y]) => [bound(cx + (x - acx) * ratio), bound(cy + (y - acy) * ratio)] as [number, number]),
+  }));
 }
 
 /** Linearly blends scale/position between two guides (rotation and warp stay untouched). */

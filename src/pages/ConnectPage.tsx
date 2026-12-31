@@ -31,6 +31,7 @@ import type { ConnectionsApi } from "../hooks/useConnections";
 import type { RoomApi, RoomRole } from "../hooks/useRoom";
 import { getRoomCode } from "../lib/api";
 import { roomInviteLink } from "../lib/bridge";
+import { preloadSmartCube } from "../lib/smartcube";
 import type { ToastFn } from "../lib/ui";
 import { MobileCamera } from "../components/MobileCamera";
 
@@ -287,16 +288,35 @@ export function ConnectPage({ connections, room, onGoSolve, toast }: ConnectPage
 
             <div className="conn-actions">
               {bluetooth.status !== "connected" ? (
-                <button className="btn primary" onClick={bluetooth.connect} disabled={bluetooth.status === "connecting" || !bluetooth.supported}>
-                  {bluetooth.status === "connecting" ? <Loader2 size={16} className="spin" /> : <Bluetooth size={16} />}
-                  {bluetooth.status === "connecting" ? "Selecciona tu cubo…" : "Conectar cubo por Bluetooth"}
-                </button>
+                <>
+                  <button
+                    className="btn primary"
+                    onClick={() => void bluetooth.connect()}
+                    onPointerEnter={() => void preloadSmartCube()}
+                    disabled={bluetooth.status === "connecting" || !bluetooth.supported}
+                  >
+                    {bluetooth.status === "connecting" ? <Loader2 size={16} className="spin" /> : <Bluetooth size={16} />}
+                    {bluetooth.status === "connecting" ? "Selecciona tu cubo…" : "Conectar cubo por Bluetooth"}
+                  </button>
+                  <button
+                    className="btn ghost sm"
+                    onClick={() => void bluetooth.connect({ acceptAllDevices: true })}
+                    onPointerEnter={() => void preloadSmartCube()}
+                    disabled={bluetooth.status === "connecting" || !bluetooth.supported}
+                    title="Muestra todos los dispositivos Bluetooth cercanos, no solo los cubos conocidos"
+                  >
+                    Buscar otros dispositivos
+                  </button>
+                </>
               ) : (
                 <button className="btn ghost" onClick={onGoSolve}>
                   <Radio size={15} /> Ir a resolver
                 </button>
               )}
-              <span className="conn-note">Los giros solo se registran mientras el timer está en marcha.</span>
+              <span className="conn-note">
+                Los giros solo se registran mientras el timer está en marcha. Si tu cubo no aparece en la lista, usa «Buscar otros dispositivos»; el navegador
+                recuerda el permiso para las próximas conexiones.
+              </span>
             </div>
           </div>
         </section>

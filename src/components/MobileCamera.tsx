@@ -307,6 +307,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const frameCanvasRef = useRef<HTMLCanvasElement>(null);
   const alignCanvasRef = useRef<HTMLCanvasElement>(null);
+  const boxCanvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number>(0);
   const trackerRef = useRef<VisionTracker | null>(null);
@@ -322,6 +323,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
   const calibratedRef = useRef(false);
   const movesCountRef = useRef(0);
   const lastMoveRef = useRef<string | undefined>(undefined);
+  const solvedRef = useRef(false);
   const syncRef = useRef(room.cameraStart);
   syncRef.current = room.cameraStart;
   /** Invalidates async alignment results from a previous run. */
@@ -426,10 +428,11 @@ export function MobileCamera({ room }: { room: RoomApi }) {
   }, []);
 
   const applyStatus = useCallback(
-    (state: CameraPeerState, text: string, extra?: { calibrated?: boolean; moves?: number; lastMove?: string | null; message?: string }) => {
+    (state: CameraPeerState, text: string, extra?: { calibrated?: boolean; moves?: number; lastMove?: string | null; solved?: boolean; message?: string }) => {
       if (extra?.calibrated !== undefined) calibratedRef.current = extra.calibrated;
       if (extra?.moves !== undefined) movesCountRef.current = extra.moves;
       if (extra && "lastMove" in extra) lastMoveRef.current = extra.lastMove || undefined;
+      if (extra?.solved !== undefined) solvedRef.current = extra.solved;
       phaseRef.current = state;
       statusTextRef.current = text;
       setPhase(state);
@@ -440,6 +443,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
         calibrated: calibratedRef.current,
         moves: movesCountRef.current,
         lastMove: lastMoveRef.current,
+        solved: solvedRef.current,
         message: extra?.message,
         event: syncRef.current?.event,
         name: room.deviceName,
@@ -487,6 +491,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       expectedRef.current = null;
       activeRef.current = false;
       calibratedRef.current = false;
+      solvedRef.current = false;
       alignedKeyRef.current = null;
       lastPreviewRef.current = "";
       scanKeyRef.current = "";
@@ -611,6 +616,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       });
       activeRef.current = true;
       calibratedRef.current = false;
+      solvedRef.current = false;
       alignedKeyRef.current = null;
       movesCountRef.current = 0;
       lastMoveRef.current = undefined;
@@ -644,6 +650,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     paletteRef.current = null;
     expectedRef.current = applyAlgToSolved(TRACK_N, tokenizeAlg(sync.scramble));
     calibratedRef.current = false;
+    solvedRef.current = false;
     calibFramesRef.current = 0;
     autoTriesRef.current = 0;
     lastAutoFrameRef.current = -Infinity;
@@ -666,6 +673,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     paletteRef.current = null;
     expectedRef.current = tracker.state.clone();
     calibratedRef.current = false;
+    solvedRef.current = false;
     calibFramesRef.current = 0;
     autoTriesRef.current = 0;
     lastAutoFrameRef.current = -Infinity;
@@ -699,6 +707,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     paletteRef.current = null;
     expectedRef.current = applyAlgToSolved(TRACK_N, tokenizeAlg(sync.scramble));
     calibratedRef.current = false;
+    solvedRef.current = false;
     calibFramesRef.current = 0;
     autoTriesRef.current = 0;
     lastAutoFrameRef.current = -Infinity;
@@ -816,7 +825,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
             anchor = { box: smoothedBox, guide: guideUsed };
           } else {
             const target = followGuide(anchor.guide, anchor.box, smoothedBox, aspect);
-            const next = clampLiveGuide(blendGuide(guideUsed, target, 0.38), aspect);
+            const next = clampLiveGuide(blendGuide(guideUsed, target, 0.48), aspect);
             const moved =
               Math.abs(next.scale - guideUsed.scale) > 0.0012 ||
               Math.abs(next.dx - guideUsed.dx) > 0.0006 ||
@@ -885,16 +894,24 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       if (result.moves.length > 0) {
         movesCountRef.current += result.moves.length;
         const last = result.moves[result.moves.length - 1].move;
+        const solved = result.solved || tr.state.isSolved();
         lastMoveRef.current = last;
         setMoves((old) => [...old, ...result.moves]);
-        flashMove(last);
+        flashMove(solved ? "✔" : last);
         // The laptop timestamps each move with its own clock; the phone time is not used.
         for (const m of result.moves) room.publishCameraMove(m.move, 0);
-        applyStatus("tracking", `Giro detectado: ${result.moves.map((m) => m.move).join(" ")}`, {
-          calibrated: true,
-          moves: movesCountRef.current,
-          lastMove: last,
-        });
+        applyStatus(
+          "tracking",
+          solved
+            ? `¡Cubo resuelto! Último giro: ${result.moves.map((m) => m.move).join(" ")}`
+            : `Giro detectado: ${result.moves.map((m) => m.move).join(" ")}`,
+          {
+            calibrated: true,
+            moves: movesCountRef.current,
+            lastMove: last,
+            solved,
+          },
+        );
       } else if (result.lost && phaseRef.current !== "lost") {
         applyStatus("lost", "Seguimiento perdido: reorienta el cubo o pulsa «Reiniciar seguimiento».", { calibrated: true });
       } else if (!result.lost && phaseRef.current === "lost" && result.matched) {
@@ -962,7 +979,9 @@ export function MobileCamera({ room }: { room: RoomApi }) {
         return;
       }
       const aspect = image.width / image.height;
-      void aligner.align(image, TRACK_N, preparedScramble, aspect, guideRef.current).then((aligned) => {
+      // Use the moving cube box (idle locator) to seed the fit at the cube's real position.
+      const hint = cubeBoxRef.current ? { ...cubeBoxRef.current } : null;
+      void aligner.align(image, TRACK_N, preparedScramble, aspect, guideRef.current, hint).then((aligned) => {
         if (cancelled || !activeRef.current || syncRef.current) return;
         if (aligned && aligned.score >= AUTO_ALIGN_MIN_SCORE && calibrationMatches(aligned.quality)) {
           const fitted = aligned.guide;
@@ -990,6 +1009,49 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, room.cameraStart?.nonce, preparedKey, guideEpoch, applyStatus, pushScan]);
+
+  /*
+   * Idle cube locator: while the camera is on but no solve is running, keep locating the
+   * cube so the moving box (and the coloured scanner once pre-aligned) already follows it.
+   * The pre-alignment above uses this box as a hint, so Start begins with the guide on the cube.
+   */
+  useEffect(() => {
+    if (!active || room.cameraStart) return;
+    const video = videoRef.current;
+    const canvas = boxCanvasRef.current;
+    if (!video || !canvas) return;
+    let stopped = false;
+    let timer = 0;
+    let smoothed: CubeBox | null = null;
+    let lost = 0;
+    const tick = () => {
+      if (stopped) return;
+      if (syncRef.current || !activeRef.current) {
+        timer = window.setTimeout(tick, 120);
+        return;
+      }
+      const image = captureSmall(video, canvas, 160);
+      if (image) {
+        const raw = locateCubeBox(image);
+        if (raw) {
+          smoothed = smoothCubeBox(smoothed, raw);
+          lost = 0;
+          pushBox(smoothed);
+        } else {
+          lost++;
+          if (lost >= 5) pushBox(null);
+          if (lost >= 14) smoothed = null;
+        }
+      }
+      timer = window.setTimeout(tick, 110);
+    };
+    timer = window.setTimeout(tick, 120);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, room.cameraStart?.nonce, pushBox]);
 
   /*
    * Lightweight live preview for the computer, fully independent from the solve tracking.
@@ -1290,6 +1352,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
         <canvas ref={canvasRef} hidden />
         <canvas ref={frameCanvasRef} hidden />
         <canvas ref={alignCanvasRef} hidden />
+        <canvas ref={boxCanvasRef} hidden />
       </div>
     </section>
   );

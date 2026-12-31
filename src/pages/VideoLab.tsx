@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Crosshair,
+  Download,
   Eye,
   Film,
   Loader2,
@@ -12,6 +13,7 @@ import {
   Save,
   Scissors,
   Sparkles,
+  Square,
   Timer,
   Trash2,
   Upload,
@@ -29,11 +31,17 @@ import type { ToastFn } from "../lib/ui";
 import {
   VisionTracker,
   calibratePalette,
+  calibrationBox,
   classifyFaceSamples,
   defaultCalibration,
+  followCalibration,
+  locateCubeBox,
   sampleCalibrationRGB,
+  smoothCubeBox,
+  type CubeBox,
   type FaceRawSamples,
 } from "../lib/vision";
+import { clipBounds, exportVideoClip } from "../lib/videoExport";
 import { MoveStream } from "../components/Moves";
 
 interface VideoLabProps {
@@ -374,6 +382,57 @@ function seekVideo(video: HTMLVideoElement, t: number): Promise<void> {
   });
 }
 
+function bracketPath(ctx: CanvasRenderingContext2D, x: number, y: number, bw: number, bh: number, len: number): void {
+  ctx.beginPath();
+  ctx.moveTo(x, y + len);
+  ctx.lineTo(x, y);
+  ctx.lineTo(x + len, y);
+  ctx.moveTo(x + bw - len, y);
+  ctx.lineTo(x + bw, y);
+  ctx.lineTo(x + bw, y + len);
+  ctx.moveTo(x + bw, y + bh - len);
+  ctx.lineTo(x + bw, y + bh);
+  ctx.lineTo(x + bw - len, y + bh);
+  ctx.moveTo(x + len, y + bh);
+  ctx.lineTo(x, y + bh);
+  ctx.lineTo(x, y + bh - len);
+}
+
+/** Corner brackets around the detected cube, drawn over the video preview. */
+function drawBoxOverlay(ctx: CanvasRenderingContext2D, box: CubeBox, w: number, h: number): void {
+  const x = box.x * w;
+  const y = box.y * h;
+  const bw = box.w * w;
+  const bh = box.h * h;
+  const len = Math.max(8, Math.min(bw, bh) * 0.24);
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
+  ctx.lineWidth = 6;
+  bracketPath(ctx, x, y, bw, bh, len);
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(198, 242, 78, 0.95)";
+  ctx.lineWidth = 2.5;
+  bracketPath(ctx, x, y, bw, bh, len);
+  ctx.stroke();
+  if (bw > 64) {
+    const label = "CUBO";
+    ctx.font = "800 10px ui-sans-serif, system-ui, sans-serif";
+    const tw = ctx.measureText(label).width;
+    const ty = Math.max(18, y - 7);
+    ctx.fillStyle = "rgba(6, 9, 14, 0.8)";
+    ctx.beginPath();
+    ctx.roundRect(x, ty - 12, tw + 12, 17, 5);
+    ctx.fill();
+    ctx.fillStyle = "#c6f24e";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, x + (tw + 12) / 2, ty - 3.5);
+  }
+  ctx.restore();
+}
+
 function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast }: VideoEditorProps) {
   const cfg = getEvent(video.event);
   const n = cfg.n || 3;
@@ -385,6 +444,10 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
   const dragRef = useRef<DragTarget | null>(null);
   const cancelRef = useRef(false);
   const workCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const boxCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const boxRef = useRef<CubeBox | null>(null);
+  const exportCancelRef = useRef({ cancelled: false });
+  const lastBoxLookupRef = useRef(0);
 
   const [aspect, setAspect] = useState(16 / 9);
   const [duration, setDuration] = useState(video.duration || 0);
@@ -407,6 +470,12 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
   const [movesText, setMovesText] = useState((video.analysisMoves || []).map((m) => m.move).join(" "));
   const [lostFrames, setLostFrames] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
+  const [liveBox, setLiveBox] = useState<CubeBox | null>(null);
+  const [showBox, setShowBox] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState(0);
+  const [exportTrim, setExportTrim] = useState(true);
+  const [exportOverlay, setExportOverlay] = useState(true);
 
   const savedSolve = video.solveId ? solves.find((s) => s.id === video.solveId) : null;
 
@@ -451,7 +520,11 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    if (!calibrating) return;
+    if (!calibrating) {
+      // Moving cube box: follows the cube on the current frame while previewing/playing.
+      if (showBox && liveBox) drawBoxOverlay(ctx, liveBox, w, h);
+      return;
+    }
     // Dim outside, draw quads.
     faces.forEach((f, fi) => {
       const color = FACE_HEX[FACE_INDEX[f.face]] || "#fff";
@@ -497,7 +570,50 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
         ctx.stroke();
       });
     });
-  }, [faces, calibrating, sizeTick, frameTick]);
+  }, [faces, calibrating, sizeTick, frameTick, liveBox, showBox]);
+
+  /* ---------------- Moving cube box on the player ---------------- */
+  const locateCurrentFrame = useCallback(() => {
+    const v = videoRef.current;
+    if (!v || !v.videoWidth || !v.videoHeight) return;
+    let probe = boxCanvasRef.current;
+    if (!probe) {
+      probe = document.createElement("canvas");
+      boxCanvasRef.current = probe;
+    }
+    const w = 160;
+    const h = Math.max(32, Math.round((w * v.videoHeight) / v.videoWidth));
+    if (probe.width !== w || probe.height !== h) {
+      probe.width = w;
+      probe.height = h;
+    }
+    const ctx = probe.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return;
+    try {
+      ctx.drawImage(v, 0, 0, w, h);
+      const raw = locateCubeBox(ctx.getImageData(0, 0, w, h));
+      if (raw) {
+        boxRef.current = smoothCubeBox(boxRef.current, raw, 0.35);
+        setLiveBox(boxRef.current);
+      }
+    } catch {
+      /* locating is best-effort */
+    }
+  }, []);
+
+  const maybeLocateCurrentFrame = useCallback(() => {
+    const now = performance.now();
+    if (now - lastBoxLookupRef.current < 130) return;
+    lastBoxLookupRef.current = now;
+    locateCurrentFrame();
+  }, [locateCurrentFrame]);
+
+  // After a seek / metadata load / leaving calibration, refresh the box on the visible frame.
+  useEffect(() => {
+    if (!showBox || calibrating) return;
+    const raf = requestAnimationFrame(() => locateCurrentFrame());
+    return () => cancelAnimationFrame(raf);
+  }, [showBox, calibrating, frameTick, locateCurrentFrame, duration]);
 
   /* ---------------- Pointer dragging of corners ---------------- */
   const pointerPos = (e: React.PointerEvent<HTMLCanvasElement>): [number, number] => {
@@ -608,6 +724,8 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
     setAnalyzing(true);
     setProgress(0);
     setLostFrames(null);
+    setLiveBox(null);
+    boxRef.current = null;
     setAnalysisInfo("Preparando el primer fotograma…");
     cancelRef.current = false;
     // Make sure calibration is stored before running.
@@ -628,18 +746,31 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
       const wctx = work.getContext("2d", { willReadFrequently: true });
       if (!wctx) throw new Error("No se pudo crear el lienzo de análisis.");
 
+      // The calibrated quads are anchored to the box where they were drawn. In every
+      // sampled frame the cube is located again so the sampling quads (and the on-screen
+      // box) follow it while it is moved, scaled or turned, instead of relying on fixed
+      // coordinates for the whole clip.
+      const anchorBox: CubeBox = calibrationBox(faces) || { x: 0, y: 0, w: 1, h: 1 };
+      let trackedBox: CubeBox | null = null;
+
       // 1) Go to the start mark and grab the reference frame for the palette.
       await seekVideo(v, start + 0.01);
       wctx.drawImage(v, 0, 0, work.width, work.height);
       const firstData = wctx.getImageData(0, 0, work.width, work.height);
-      const rawFirst: FaceRawSamples = sampleCalibrationRGB(firstData, faces, n);
-      const palette = calibratePalette(n, faces, scrambledState, rawFirst);
+      const firstBox = locateCubeBox(firstData);
+      if (firstBox) trackedBox = smoothCubeBox(null, firstBox);
+      boxRef.current = trackedBox;
+      setLiveBox(trackedBox);
+      const firstFaces = trackedBox ? followCalibration(faces, anchorBox, trackedBox) : faces;
+      const rawFirst: FaceRawSamples = sampleCalibrationRGB(firstData, firstFaces, n);
+      const palette = calibratePalette(n, firstFaces, scrambledState, rawFirst);
 
       // 2) Walk the video sampling ~20 frames per second.
       const step = 0.05;
       const totalFrames = Math.max(1, Math.ceil((end - start) / step));
       let detected: MoveToken[] = [];
       let lostCount = 0;
+      let boxLost = 0;
       let lastUi = 0;
       setAnalysisInfo(`Analizando ${totalFrames} fotogramas…`);
       setMoves([]);
@@ -653,7 +784,18 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
         await seekVideo(v, t);
         wctx.drawImage(v, 0, 0, work.width, work.height);
         const image = wctx.getImageData(0, 0, work.width, work.height);
-        const raw = sampleCalibrationRGB(image, faces, n);
+        const located = locateCubeBox(image);
+        if (located) {
+          trackedBox = smoothCubeBox(trackedBox, located, 0.55);
+          boxLost = 0;
+        } else {
+          boxLost++;
+          // Cube hidden for a while (hand covering it, camera pan): fall back to the
+          // calibration coordinates until it is found again.
+          if (boxLost > 12) trackedBox = null;
+        }
+        const frameFaces = trackedBox ? followCalibration(faces, anchorBox, trackedBox) : faces;
+        const raw = sampleCalibrationRGB(image, frameFaces, n);
         const classified = classifyFaceSamples(raw, palette);
         const result = tracker.process(classified, (t - start) * 1000);
         if (result.moves.length > 0) detected = [...detected, ...result.moves];
@@ -666,6 +808,8 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
           setMoves(detected);
           setMovesText(detected.map((m) => m.move).join(" "));
           setCurrentTime(v.currentTime);
+          boxRef.current = trackedBox;
+          setLiveBox(trackedBox);
           setFrameTick((x) => x + 1);
           await new Promise((r) => setTimeout(r, 0));
         }
@@ -676,11 +820,15 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
         toast("info", "Análisis cancelado");
         setAnalysisInfo("");
       } else {
+        const solvedAtEnd = tracker.state.isSolved();
         setProgress(1);
         setLostFrames(lostCount);
+        boxRef.current = trackedBox;
+        setLiveBox(trackedBox);
+        setFrameTick((x) => x + 1);
         setAnalysisInfo(
           detected.length > 0
-            ? `Listo: ${detected.length} movimientos detectados en ${(end - start).toFixed(1)} s.`
+            ? `Listo: ${detected.length} movimientos detectados en ${(end - start).toFixed(1)} s.${solvedAtEnd ? " · Cubo resuelto ✔" : ""}`
             : "No se detectaron movimientos. Revisa la calibración o el scramble.",
         );
         onUpdateVideo(video.id, {
@@ -692,7 +840,11 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
         });
         setMovesDirty(false);
         if (detected.length > 0) {
-          toast("success", "Análisis completado", `${detected.length} movimientos detectados. Revisa y corrige si hace falta.`);
+          toast(
+            "success",
+            solvedAtEnd ? "Análisis completado · cubo resuelto" : "Análisis completado",
+            solvedAtEnd ? `${detected.length} movimientos detectados y el cubo queda resuelto.` : `${detected.length} movimientos detectados. Revisa y corrige si hace falta.`,
+          );
         } else {
           toast("info", "Sin movimientos detectados", "La visión es experimental: ajusta las caras o corrige los giros a mano.");
         }
@@ -798,6 +950,76 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
   const estimatedMs = Math.max(0, duration_s * 1000);
   const computedMeta = useMemo(() => (moves.length ? analyzeMoves(moves, video.event, Math.max(1, estimatedMs), scramble) : null), [moves, video.event, estimatedMs, scramble]);
 
+  /** Solved state reached by applying the scramble followed by the detected/edited moves. */
+  const solvedState = useMemo(() => {
+    if (!visionCapable || moves.length === 0) return null;
+    try {
+      return applyAlgToSolved(n, [...tokenizeAlg(scramble), ...moves.map((m) => m.move)]).isSolved();
+    } catch {
+      return null;
+    }
+  }, [visionCapable, moves, scramble, n]);
+
+  /* ---------------- Video clip export ---------------- */
+  const exportBounds = useMemo(() => clipBounds(duration, startMark, endMark, exportTrim), [duration, startMark, endMark, exportTrim]);
+
+  const exportClip = async () => {
+    if (exporting) return;
+    if (!exportBounds) {
+      toast("error", "Rango no válido", "El final debe ser posterior al inicio y el video debe estar cargado.");
+      return;
+    }
+    videoRef.current?.pause();
+    exportCancelRef.current = { cancelled: false };
+    setExporting(true);
+    setExportProgress(0);
+    try {
+      const result = await exportVideoClip(
+        {
+          src: video.url,
+          start: exportBounds.start,
+          end: exportBounds.end,
+          duration: exportBounds.duration,
+          trim: exportTrim,
+          filename: video.name,
+          overlay: exportOverlay,
+          showBox,
+          overlayInfo: { moves: moves.map((m) => m.move), eventLabel: cfg.short },
+          onProgress: (f) => setExportProgress(f),
+          cancelSignal: exportCancelRef.current,
+        },
+        (canvas) => {
+          const ctx = canvas.getContext("2d", { willReadFrequently: true });
+          if (!ctx) return null;
+          try {
+            return locateCubeBox(ctx.getImageData(0, 0, canvas.width, canvas.height));
+          } catch {
+            return null;
+          }
+        },
+      );
+      const url = URL.createObjectURL(result.blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = result.filename;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+      toast("success", "Video exportado", `${result.filename} · ${formatBytes(result.blob.size)}`);
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        toast("info", "Exportación cancelada");
+      } else {
+        toast("error", "No se pudo exportar el video", err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setExporting(false);
+      setExportProgress(0);
+    }
+  };
+
   /* ---------------- Render ---------------- */
   return (
     <section className="card editor-card" style={{ "--event-accent": cfg.accent } as React.CSSProperties}>
@@ -814,6 +1036,11 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
           </div>
         </div>
         <div className="editor-head-right">
+          {solvedState && (
+            <span className="tag ok big">
+              <CheckCircle2 size={13} /> Cubo resuelto
+            </span>
+          )}
           {savedSolve && (
             <span className="tag ok big">
               <CheckCircle2 size={13} /> Solve guardado: {formatSolveTime(savedSolve)}
@@ -889,8 +1116,12 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
               src={video.url}
               controls={!calibrating}
               playsInline
-              preload="metadata"
+              preload="auto"
               onLoadedMetadata={onLoadedMetadata}
+              onLoadedData={() => {
+                setFrameTick((t) => t + 1);
+                if (!calibrating && showBox) maybeLocateCurrentFrame();
+              }}
               onDurationChange={() => {
                 const v = videoRef.current;
                 if (v && Number.isFinite(v.duration)) setDuration(v.duration);
@@ -898,6 +1129,7 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
               }}
               onTimeUpdate={(e) => {
                 if (!calibrating) setCurrentTime(e.currentTarget.currentTime);
+                if (!calibrating && !analyzing && showBox) maybeLocateCurrentFrame();
               }}
               onSeeked={(e) => {
                 setCurrentTime(e.currentTarget.currentTime);
@@ -915,6 +1147,11 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
             {calibrating && (
               <div className="calib-hint">
                 <Eye size={13} /> Vista de calibración · pausa el video en un fotograma con el cubo quieto y bien visible
+              </div>
+            )}
+            {!calibrating && showBox && liveBox && (
+              <div className="calib-hint box-hint">
+                <Crosshair size={13} /> Recuadro del cubo en seguimiento
               </div>
             )}
           </div>
@@ -973,6 +1210,57 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
               {startMark > 0 && <span className="muted">La reconstrucción se guarda con marcas de tiempo desde el inicio.</span>}
             </div>
           </div>
+
+          {/* Export clip */}
+          <div className={`export-panel ${exporting ? "is-exporting" : ""}`}>
+            <div className="export-head">
+              <span className="mark-label">
+                <Download size={14} /> Exportar video
+              </span>
+              <span className="mark-value mono">
+                {exportBounds ? `${fmtClock(exportBounds.end - exportBounds.start)}` : "—"}
+              </span>
+              <div className="export-options">
+                <label className="check-inline">
+                  <input type="checkbox" checked={exportTrim} onChange={(e) => setExportTrim(e.target.checked)} disabled={exporting} />
+                  <span>Solo entre marcas ({fmtClock(startMark >= 0 ? startMark : 0)} – {fmtClock(endMark > 0 ? endMark : duration)})</span>
+                </label>
+                <label className="check-inline">
+                  <input type="checkbox" checked={exportOverlay} onChange={(e) => setExportOverlay(e.target.checked)} disabled={exporting} />
+                  <span>Tiempo y giros</span>
+                </label>
+                <label className="check-inline">
+                  <input type="checkbox" checked={showBox} onChange={(e) => setShowBox(e.target.checked)} disabled={exporting} />
+                  <span>Recuadro del cubo</span>
+                </label>
+              </div>
+              <div className="export-actions">
+                {!exporting ? (
+                  <button className="btn ghost sm" onClick={() => void exportClip()} disabled={analyzing || !exportBounds}>
+                    <Download size={14} /> Exportar clip
+                  </button>
+                ) : (
+                  <button
+                    className="btn danger-ghost sm"
+                    onClick={() => {
+                      exportCancelRef.current.cancelled = true;
+                    }}
+                  >
+                    <Square size={12} /> Cancelar exportación
+                  </button>
+                )}
+                <span className="hint-inline">Se renderiza en tiempo real y se descarga en MP4 o WebM según el navegador.</span>
+              </div>
+              {exporting && (
+                <div className="analysis-progress">
+                  <div className="progress-track">
+                    <div className="progress-fill" style={{ width: `${Math.round(exportProgress * 100)}%` }} />
+                  </div>
+                  <span className="mono">{Math.round(exportProgress * 100)}%</span>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
 
         {/* ---------- Right: panel ---------- */}
@@ -1023,7 +1311,7 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
                     <button
                       className="btn primary"
                       onClick={analyze}
-                      disabled={!scramble.trim() || duration_s < 0.2}
+                      disabled={!scramble.trim() || duration_s < 0.2 || exporting}
                       title={!scramble.trim() ? "Define primero el scramble" : "Analizar el video entre las marcas"}
                     >
                       <Wand2 size={16} /> Analizar movimientos
@@ -1058,6 +1346,21 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
                       más abajo.
                     </span>
                   </div>
+                )}
+                {solvedState !== null && !analyzing && (
+                  solvedState ? (
+                    <div className="inline-ok">
+                      <CheckCircle2 size={15} />
+                      <span>¡Cubo resuelto! El scramble y los movimientos {movesDirty ? "escritos" : "detectados"} devuelven el cubo a su estado resuelto.</span>
+                    </div>
+                  ) : (
+                    <div className="inline-warn">
+                      <AlertTriangle size={15} />
+                      <span>
+                        El estado final no está resuelto: puede faltar algún giro, sobrar uno o haberse detectado mal. Revisa la secuencia o el scramble antes de guardar.
+                      </span>
+                    </div>
+                  )
                 )}
               </>
             ) : (

@@ -26,6 +26,8 @@ export interface CameraPeerStatus {
   calibrated?: boolean;
   moves?: number;
   lastMove?: string;
+  /** True once the tracked cube state is fully solved. */
+  solved?: boolean;
   message?: string;
   event?: EventId;
   name?: string;
@@ -142,6 +144,7 @@ function cleanCameraStatus(raw: any, fallbackName?: string): CameraPeerStatus {
     calibrated: raw?.calibrated === undefined ? undefined : Boolean(raw.calibrated),
     moves: raw?.moves === undefined ? undefined : Number(raw.moves) || 0,
     lastMove: typeof raw?.lastMove === "string" && raw.lastMove ? raw.lastMove : undefined,
+    solved: raw?.solved === undefined ? undefined : Boolean(raw.solved),
     message: typeof raw?.message === "string" && raw.message ? raw.message : undefined,
     event: raw?.event as EventId | undefined,
     name: (typeof raw?.name === "string" && raw.name) || fallbackName,

@@ -619,6 +619,61 @@
   color: var(--text-1);
 }
 
+/* Export clip */
+
+.export-panel {
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.024);
+  padding: 11px 12px;
+}
+
+.export-panel.is-exporting {
+  border-color: rgba(198, 242, 78, 0.32);
+}
+
+.export-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.export-options {
+  display: flex;
+  align-items: center;
+  gap: 6px 16px;
+  flex-wrap: wrap;
+}
+
+.check-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+.check-inline input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.export-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px 10px;
+  flex-wrap: wrap;
+}
+
+.calib-hint.box-hint {
+  top: 10px;
+  bottom: auto;
+}
+
 /* Right panel blocks */
 
 .editor-block {

@@ -47,16 +47,17 @@ El proyecto se despliega como sitio estático de Vite (`npm run build` → `dist
 - Detección visual **experimental para 3×3**, con las caras **U (superior), F (frontal) y R (derecha)** visibles. El cubo puede moverse por el encuadre: un recuadro móvil lo sigue y la guía se adapta a su posición y tamaño (el auto-ajuste en segundo plano termina de encajar la perspectiva).
 - Buena iluminación, sin tapar pegatinas con los dedos y sin mover la cámara durante el solve.
 - Si el seguimiento se pierde o la calibración no reconoce el scramble, recoloca el cubo mezclado y pulsa **Reiniciar seguimiento** en el móvil. **Recalibrar colores** vuelve a calibrar con el estado actual del cubo.
-- Para el analizador de vídeos (2×2, 3×3 y 3×3 OH) sigue disponible la calibración manual con regiones ajustables en **Video Lab**.
+- La cámara envía el estado **«¡Cubo resuelto!»** cuando el cubo vuelve a estar resuelto y la laptop lo muestra en la tarjeta de cámara, además del auto-stop del timer.
+- Para el analizador de vídeos (2×2, 3×3 y 3×3 OH) sigue disponible la calibración manual con regiones ajustables en **Video Lab**: el recuadro del cubo y las caras calibradas siguen al cubo durante el análisis, se detectan giros rápidos de hasta 3 movimientos entre muestras y se indica si el estado final queda resuelto.
 - No se anuncia detección automática para Megaminx, Pyraminx, Skewb, Square-1, Clock, blindfolded ni cubos grandes.
 
 ## Otras funciones
 - **Timer** con inspección WCA de 15 s, penalizaciones +2/DNF, medias oficiales y auto-stop al completar el cubo.
 - **Inicio manteniendo pulsado** (estilo csTimer) con sensibilidad ajustable (0,1–1,0 s), barra de progreso y aviso al quedar listo; se puede desactivar desde el propio timer o en Ajustes.
 - **Registro manual de tiempos** desde el timer (botón *Tiempo manual*): acepta `12.34`, `1:02.50` o solo dígitos (`12345` = 123.45 s), penalización y movimientos opcionales, y lo guarda en la sesión y evento activos con el scramble actual.
-- **Cubo inteligente** por Web Bluetooth (GAN, MoYu AI/Weilong, QiYi/X-Man, GoCube, Giiker…), **USB directo** por Web Serial y **puente serie** del servidor local. Los giros hechos con el cubo desconectado del timer (en reposo o en inspección) se conservan al volver a **Solve**, igual que el estado resuelto tras terminar un solve.
+- **Cubo inteligente** por Web Bluetooth (GAN, MoYu AI/Weilong, QiYi/X-Man, GoCube, Giiker…), **USB directo** por Web Serial y **puente serie** del servidor local. El módulo Bluetooth se precarga al abrir la app para que el selector del navegador aparezca al instante (sin perder el gesto del clic), hay botón **Buscar otros dispositivos** si el cubo no está en la lista, se detecta la desconexión (evento del cubo y enlace GATT) y la batería se muestra en porcentaje. Los giros hechos con el cubo desconectado del timer (en reposo o en inspección) se conservan al volver a **Solve**, igual que el estado resuelto tras terminar un solve.
 - **Sesiones** con estadísticas, historial, importación/exportación y almacenamiento local o en el backend Node.
-- **Video Lab** para subir, marcar, analizar y guardar solves desde vídeo, con almacenamiento local en el navegador (IndexedDB) cuando no hay backend.
+- **Video Lab** para subir, marcar, analizar y guardar solves desde vídeo, con almacenamiento local en el navegador (IndexedDB) cuando no hay backend. Incluye **exportar clip** (entre las marcas o el video completo) con tiempo, giros y recuadro del cubo opcionales, descargado como MP4 o WebM según el navegador.
 
 ## Pruebas
 ```bash

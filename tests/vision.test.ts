@@ -8,11 +8,13 @@ import {
   VisionTracker,
   autoAlignGuide,
   calibratePalette,
+  calibrationBox,
   calibrationMatches,
   calibrationQuality,
   clampLiveGuide,
   classifyFaceSamples,
   defaultCalibration,
+  followCalibration,
   followGuide,
   guideForBox,
   guideToCalibration,
@@ -361,6 +363,54 @@ describe("VisionTracker", () => {
     expect(tracker.moves.map((m) => m.move)).toEqual(seq);
   });
 
+  it("detects three fast turns that land between samples", () => {
+    const scramble = "R U F' L2 D B R2 U'";
+    const start = scrambleState(scramble);
+    const tracker = new VisionTracker(N, ["U", "F", "R"], scramble);
+    const initial = classifyFaceSamples(frameFromState(start), calibratePalette(N, FACES, start, frameFromState(start)));
+    expect(tracker.process(initial, 0).matched).toBe(true);
+
+    const next = start.clone();
+    for (const mv of ["R", "U", "F"]) expect(next.apply(mv)).toBe(true);
+    const raw = frameFromState(next);
+    const observed = classifyFaceSamples(raw, calibratePalette(N, FACES, next, raw));
+    expect(tracker.process(observed, 100).moves).toEqual([]);
+    const accepted = tracker.process(observed, 200);
+    // Either the exact triple or an equivalent shorter reduction is acceptable as long as
+    // the tracked state lands on the real cube state.
+    expect(accepted.moves.length).toBeGreaterThan(0);
+    expect(accepted.moves.length).toBeLessThanOrEqual(3);
+    expect(tracker.state.isSolved()).toBe(next.isSolved());
+    expect(tracker.state.faceColors(0)).toEqual(next.faceColors(0));
+    expect(tracker.state.faceColors(1)).toEqual(next.faceColors(1));
+    expect(tracker.state.faceColors(2)).toEqual(next.faceColors(2));
+  });
+
+  it("reports the solved state once the turns return the cube to solved", () => {
+    const scramble = "R U";
+    const state = scrambleState(scramble);
+    const tracker = new VisionTracker(N, ["U", "F", "R"], scramble);
+    const raw0 = frameFromState(state);
+    const initial = tracker.process(classifyFaceSamples(raw0, calibratePalette(N, FACES, state, raw0)), 0);
+    expect(initial.solved).toBe(false);
+    expect(tracker.state.isSolved()).toBe(false);
+
+    let t = 100;
+    let solvedSeen = false;
+    for (const mv of ["U'", "R'"]) {
+      expect(state.apply(mv)).toBe(true);
+      const raw = frameFromState(state);
+      const obs = classifyFaceSamples(raw, calibratePalette(N, FACES, state, raw));
+      tracker.process(obs, t);
+      const res = tracker.process(obs, t + 50);
+      expect(res.moves.map((m) => m.move)).toEqual([mv]);
+      solvedSeen = res.solved;
+      t += 200;
+    }
+    expect(solvedSeen).toBe(true);
+    expect(tracker.state.isSolved()).toBe(true);
+  });
+
   it("flags tracking as lost after unexplained colour changes", () => {
     const scramble = "R U F'";
     const state = scrambleState(scramble);
@@ -489,5 +539,56 @@ describe("live cube bounding box", () => {
     // Doubling the area scales the guide by sqrt(2), clamped to the safe range.
     const bigger = followGuide(anchorGuide, a, { ...a, w: a.w * 1.3, h: a.h * 1.3 }, aspect);
     expect(bigger.scale / anchorGuide.scale).toBeCloseTo(1.3, 3);
+  });
+
+  it("bounds the calibration quads and moves them with the cube box", () => {
+    const faces = defaultCalibration(N);
+    const box = calibrationBox(faces)!;
+    expect(box).not.toBeNull();
+    const pts = faces.flatMap((f) => f.quad as [number, number][]);
+    const minX = Math.min(...pts.map((p) => p[0]));
+    const maxX = Math.max(...pts.map((p) => p[0]));
+    const minY = Math.min(...pts.map((p) => p[1]));
+    const maxY = Math.max(...pts.map((p) => p[1]));
+    expect(box.x).toBeCloseTo(minX, 6);
+    expect(box.w).toBeCloseTo(maxX - minX, 6);
+    expect(box.y).toBeCloseTo(minY, 6);
+    expect(box.h).toBeCloseTo(maxY - minY, 6);
+    expect(calibrationBox([])).toBeNull();
+
+    // Same box: faces stay (up to floating point) identical.
+    const same = followCalibration(faces, box, box);
+    faces.forEach((f, fi) => {
+      f.quad.forEach(([x, y], ci) => {
+        expect(same[fi].quad[ci][0]).toBeCloseTo(x, 9);
+        expect(same[fi].quad[ci][1]).toBeCloseTo(y, 9);
+      });
+    });
+
+    // Cube shifted right: every quad vertex shifts by the same delta.
+    const shifted: CubeBox = { ...box, x: box.x + 0.2 };
+    const moved = followCalibration(faces, box, shifted);
+    faces.forEach((f, fi) => {
+      f.quad.forEach(([x], ci) => {
+        expect((moved[fi].quad[ci][0] as number) - x).toBeCloseTo(0.2, 6);
+        expect(moved[fi].quad[ci][1]).toBeCloseTo(f.quad[ci][1] as number, 6);
+      });
+    });
+
+    // Cube 30% bigger around the same centre: quads grow by 1.3 around that centre.
+    const cx = box.x + box.w / 2;
+    const cy = box.y + box.h / 2;
+    const bigger: CubeBox = { x: cx - (box.w * 1.3) / 2, y: cy - (box.h * 1.3) / 2, w: box.w * 1.3, h: box.h * 1.3 };
+    const scaled = followCalibration(faces, box, bigger);
+    faces.forEach((f, fi) => {
+      f.quad.forEach(([x, y], ci) => {
+        expect(scaled[fi].quad[ci][0]).toBeCloseTo(cx + (x - cx) * 1.3, 5);
+        expect(scaled[fi].quad[ci][1]).toBeCloseTo(cy + (y - cy) * 1.3, 5);
+      });
+    });
+
+    // Extreme jumps are clamped to a safe zoom range.
+    const huge = followCalibration(faces, box, { x: 0, y: 0, w: 1, h: 1 });
+    expect(huge).toHaveLength(faces.length);
   });
 });

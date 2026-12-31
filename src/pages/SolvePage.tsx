@@ -11,6 +11,7 @@ import {
 import {
   Bluetooth,
   Camera,
+  CheckCircle2,
   ChevronDown,
   Copy,
   Flag,
@@ -668,7 +669,7 @@ export function SolvePage(props: SolvePageProps) {
                 </span>
                 <div className="side-conn-text">
                   <b>Cámara móvil · {camera?.name || "conectada"}</b>
-                  <span>{cameraStatusText(camera?.status?.state, Boolean(camera?.status?.active)).short}</span>
+                  <span>{cameraStatusText(camera?.status?.state, Boolean(camera?.status?.active), Boolean(camera?.status?.solved)).short}</span>
                 </div>
                 <button className="btn ghost sm" onClick={onOpenConnect}>
                   Gestionar
@@ -726,7 +727,10 @@ export interface LiveCameraInfo {
   name?: string;
 }
 
-function cameraStatusText(state?: CameraPeerState, active = false): { short: string; long: string; tone: "on" | "warn" | "off" } {
+function cameraStatusText(state?: CameraPeerState, active = false, solved = false): { short: string; long: string; tone: "on" | "warn" | "off" } {
+  if (solved && state === "tracking") {
+    return { short: "¡Cubo resuelto! ✔", long: "La cámara leyó el estado resuelto del cubo.", tone: "on" };
+  }
   switch (state) {
     case "tracking":
       return { short: "Analizando giros en vivo", long: "Detectando cada giro del cubo y enviándolo al timer.", tone: "on" };
@@ -752,7 +756,7 @@ function cameraStatusText(state?: CameraPeerState, active = false): { short: str
 function CameraSensorCard({ camera, onOpenConnect }: { camera?: LiveCameraInfo; onOpenConnect: () => void }) {
   const st = camera?.status;
   const active = Boolean(st?.active);
-  const info = cameraStatusText(st?.state, active);
+  const info = cameraStatusText(st?.state, active, Boolean(st?.solved));
   const name = st?.name || camera?.name;
   return (
     <section className={`card camera-sensor-card tone-${info.tone}`}>
@@ -785,6 +789,11 @@ function CameraSensorCard({ camera, onOpenConnect }: { camera?: LiveCameraInfo; 
           {st?.lastMove && (
             <span className="tag mono">
               último: <b>{st.lastMove}</b>
+            </span>
+          )}
+          {st?.solved && st.state === "tracking" && (
+            <span className="tag ok">
+              <CheckCircle2 size={12} /> resuelto
             </span>
           )}
           {!active && <span className="tag">cámara inactiva</span>}

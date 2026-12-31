@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { connectWebSerial, parseSerialLine, serialSupported, type SerialConnection } from "../lib/serial";
-import { bluetoothSupported, connectSmartCube, type SmartCubeConnection } from "../lib/smartcube";
+import {
+  bluetoothErrorMessage,
+  bluetoothSupported,
+  connectSmartCube,
+  preloadSmartCube,
+  type SmartCubeConnection,
+} from "../lib/smartcube";
 
 export type ConnStatus = "disconnected" | "connecting" | "connected";
 
@@ -75,44 +81,53 @@ export function useConnections(options: Options) {
     setLastSignal({ move, at: Date.now(), source: source === "smartcube" ? "Bluetooth" : "USB" });
   }, []);
 
-  const connectBluetooth = useCallback(async () => {
-    if (btRef.current) return;
-    if (!btSupported) {
-      handlersRef.current.onToast(
-        "error",
-        "Web Bluetooth no disponible",
-        "Usa Chrome o Edge (Android o escritorio) y abre la app en localhost o HTTPS.",
-      );
-      return;
-    }
-    setBluetooth({ status: "connecting" });
-    try {
-      const conn = await connectSmartCube(
-        (move) => {
-          signal(move, "smartcube");
-          handlersRef.current.onMove(move, "smartcube");
-        },
-        () => {
-          if (!btRef.current) return;
-          btRef.current = null;
-          setBluetooth({ status: "disconnected" });
-          handlersRef.current.onToast("info", "Cubo desconectado", "La conexión Bluetooth se ha cerrado.");
-        },
-        (level) => {
-          setBluetooth((b) => (b.status === "connected" ? { ...b, battery: level } : b));
-        },
-      );
-      btRef.current = conn;
-      setBluetooth({ status: "connected", name: conn.name, battery: null });
-      handlersRef.current.onToast("success", "Cubo conectado", `${conn.name} listo. Pulsa Start y empieza a resolver.`);
-    } catch (err) {
-      btRef.current = null;
-      setBluetooth({ status: "disconnected" });
-      if (!isUserCancel(err)) {
-        handlersRef.current.onToast("error", "No se pudo conectar el cubo", errorText(err));
+  const btBusyRef = useRef(false);
+  const connectBluetooth = useCallback(
+    async (opts?: { acceptAllDevices?: boolean }) => {
+      if (btRef.current || btBusyRef.current) return;
+      if (!btSupported) {
+        handlersRef.current.onToast(
+          "error",
+          "Web Bluetooth no disponible",
+          "Usa Chrome o Edge (Android o escritorio) y abre la app en localhost o HTTPS.",
+        );
+        return;
       }
-    }
-  }, [btSupported, signal]);
+      btBusyRef.current = true;
+      setBluetooth({ status: "connecting" });
+      try {
+        // `cubing/bluetooth` is preloaded on mount, so the chooser opens inside this click.
+        const conn = await connectSmartCube(
+          (move) => {
+            signal(move, "smartcube");
+            handlersRef.current.onMove(move, "smartcube");
+          },
+          () => {
+            if (!btRef.current) return;
+            btRef.current = null;
+            setBluetooth({ status: "disconnected" });
+            handlersRef.current.onToast("info", "Cubo desconectado", "La conexión Bluetooth se ha cerrado.");
+          },
+          (level) => {
+            setBluetooth((b) => (b.status === "connected" ? { ...b, battery: level } : b));
+          },
+          { acceptAllDevices: Boolean(opts?.acceptAllDevices) },
+        );
+        btRef.current = conn;
+        setBluetooth({ status: "connected", name: conn.name, battery: null });
+        handlersRef.current.onToast("success", "Cubo conectado", `${conn.name} listo. Pulsa Start y empieza a resolver.`);
+      } catch (err) {
+        btRef.current = null;
+        setBluetooth({ status: "disconnected" });
+        if (!isUserCancel(err)) {
+          handlersRef.current.onToast("error", "No se pudo conectar el cubo", bluetoothErrorMessage(err));
+        }
+      } finally {
+        btBusyRef.current = false;
+      }
+    },
+    [btSupported, signal],
+  );
 
   const disconnectBluetooth = useCallback(() => {
     const conn = btRef.current;
@@ -252,6 +267,9 @@ export function useConnections(options: Options) {
 
   useEffect(() => {
     refreshSerialStatus();
+    // Warm the Bluetooth chunk so the first "connect" click opens the chooser instantly
+    // instead of losing the user gesture while the big module downloads.
+    if (btSupported) void preloadSmartCube();
     return () => {
       try {
         btRef.current?.disconnect();

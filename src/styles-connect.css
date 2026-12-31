@@ -198,6 +198,24 @@
   color: #fef3c7;
 }
 
+.inline-ok {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(198, 242, 78, 0.28);
+  background: rgba(198, 242, 78, 0.08);
+  color: #dcf99a;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.inline-ok svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
 .conn-actions {
   display: flex;
   align-items: center;
