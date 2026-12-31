@@ -25,6 +25,13 @@ export interface CameraPeerStatus {
   active: boolean;
   calibrated?: boolean;
   moves?: number;
+  /** Turns (HTM) counted by the phone's live analysis. */
+  htm?: number;
+  /** Pauses between detected turns (gaps ≥ 450 ms). */
+  pauses?: number;
+  /** Whole-cube rotations (x/y/z) present in the sequence. */
+  rotations?: number;
+  tps?: number;
   lastMove?: string;
   /** True once the tracked cube state is fully solved. */
   solved?: boolean;
@@ -143,6 +150,10 @@ function cleanCameraStatus(raw: any, fallbackName?: string): CameraPeerStatus {
     active: Boolean(raw?.active),
     calibrated: raw?.calibrated === undefined ? undefined : Boolean(raw.calibrated),
     moves: raw?.moves === undefined ? undefined : Number(raw.moves) || 0,
+    htm: raw?.htm === undefined ? undefined : Number(raw.htm) || 0,
+    pauses: raw?.pauses === undefined ? undefined : Number(raw.pauses) || 0,
+    rotations: raw?.rotations === undefined ? undefined : Number(raw.rotations) || 0,
+    tps: raw?.tps === undefined ? undefined : Number(raw.tps) || 0,
     lastMove: typeof raw?.lastMove === "string" && raw.lastMove ? raw.lastMove : undefined,
     solved: raw?.solved === undefined ? undefined : Boolean(raw.solved),
     message: typeof raw?.message === "string" && raw.message ? raw.message : undefined,

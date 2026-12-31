@@ -17,6 +17,7 @@ import {
   followCalibration,
   followGuide,
   guideForBox,
+  guideOutline,
   guideToCalibration,
   liveCameraCalibration,
   locateCubeBox,
@@ -590,5 +591,38 @@ describe("live cube bounding box", () => {
     // Extreme jumps are clamped to a safe zoom range.
     const huge = followCalibration(faces, box, { x: 0, y: 0, w: 1, h: 1 });
     expect(huge).toHaveLength(faces.length);
+  });
+});
+
+describe("guide outline (detection square)", () => {
+  it("returns the six outer vertices of the three-face guide, centred by default", () => {
+    const aspect = 16 / 9;
+    const outline = guideOutline(DEFAULT_LIVE_GUIDE, aspect);
+    expect(outline).toHaveLength(6);
+    const cx = outline.reduce((s, p) => s + p[0], 0) / 6;
+    const cy = outline.reduce((s, p) => s + p[1], 0) / 6;
+    expect(cx).toBeCloseTo(0.5, 5);
+    expect(cy).toBeCloseTo(0.5, 5);
+    for (const [x, y] of outline) {
+      expect(x).toBeGreaterThan(0);
+      expect(x).toBeLessThan(1);
+      expect(y).toBeGreaterThan(0);
+      expect(y).toBeLessThan(1);
+    }
+  });
+
+  it("follows the cube box when the guide is translated and rescaled", () => {
+    const aspect = 16 / 9;
+    const anchorBox: CubeBox = { x: 0.3, y: 0.3, w: 0.4, h: 0.4 };
+    const movedBox: CubeBox = { x: 0.5, y: 0.35, w: 0.4, h: 0.4 };
+    const movedGuide = followGuide(DEFAULT_LIVE_GUIDE, anchorBox, movedBox, aspect);
+    const before = guideOutline(DEFAULT_LIVE_GUIDE, aspect);
+    const after = guideOutline(movedGuide, aspect);
+    const cxBefore = before.reduce((s, p) => s + p[0], 0) / 6;
+    const cxAfter = after.reduce((s, p) => s + p[0], 0) / 6;
+    const cyBefore = before.reduce((s, p) => s + p[1], 0) / 6;
+    const cyAfter = after.reduce((s, p) => s + p[1], 0) / 6;
+    expect(cxAfter - cxBefore).toBeCloseTo(0.2, 3);
+    expect(cyAfter - cyBefore).toBeCloseTo(0.05, 3);
   });
 });

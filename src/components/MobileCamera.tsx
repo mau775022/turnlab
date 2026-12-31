@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { Camera, CameraOff, CircleAlert, Move, RefreshCw, RotateCcw, ScanLine, Wifi } from "lucide-react";
 import { FACE_HEX, FACE_RGB, applyAlgToSolved, type CubeState } from "../lib/cubeState";
+import { analyzeMoves } from "../lib/analysis";
+import { formatMs } from "../lib/format";
 import { tokenizeAlg } from "../lib/notation";
 import {
   DEFAULT_LIVE_GUIDE,
@@ -15,6 +17,8 @@ import {
   clampLiveGuide,
   classifyFaceSamples,
   followGuide,
+  guideForBox,
+  guideOutline,
   guideToCalibration,
   locateCubeBox,
   quadPoint,
@@ -28,6 +32,7 @@ import {
 import { AutoAligner } from "../lib/alignClient";
 import type { CameraPeerState, CameraPeerStatus } from "../lib/bridge";
 import type { RoomApi } from "../hooks/useRoom";
+import { CubeSimulation } from "./CubeSimulation";
 import type { CalibrationFace, Face, MoveToken } from "../../shared/types";
 
 const TRACK_N = 3;
@@ -65,6 +70,27 @@ interface ScanState {
   matched: number;
   known: number;
   total: number;
+}
+
+/** Live solve summary shown on the phone and sent to the computer with each status. */
+interface CameraStats {
+  htm: number;
+  pauses: number;
+  longestPause: number;
+  rotations: number;
+  tps: number;
+  doubles: number;
+}
+
+const EMPTY_CAMERA_STATS: CameraStats = { htm: 0, pauses: 0, longestPause: 0, rotations: 0, tps: 0, doubles: 0 };
+
+/** True when this phone has a user-adjusted guide saved from a previous session. */
+function hasSavedGuide(): boolean {
+  try {
+    return Boolean(localStorage.getItem(GUIDE_KEY));
+  } catch {
+    return false;
+  }
 }
 
 function loadGuide(): LiveGuide {
@@ -131,16 +157,7 @@ function drawScannerPreview(
   faces: CalibrationFace[],
   cells: Partial<Record<Face, number[]>> | null,
   n: number,
-  box?: CubeBox | null,
 ) {
-  if (box) {
-    // Same moving bounding box the phone shows, so the computer preview matches the scanner.
-    ctx.save();
-    ctx.strokeStyle = "rgba(198, 242, 78, 0.92)";
-    ctx.lineWidth = Math.max(2, w * 0.007);
-    ctx.strokeRect(box.x * w, box.y * h, box.w * w, box.h * h);
-    ctx.restore();
-  }
   if (!cells) return;
   for (const face of faces) {
     const faceCells = cells[face.face];
@@ -170,9 +187,9 @@ function drawScannerPreview(
 
 /**
  * SVG scanner overlay:
+ * - the detection square (outer outline of the three visible faces) that follows the cube;
  * - three face quads (U, F, R) with their sticker grid;
- * - every detected sticker painted with its classified colour (Cubiq-style scanner);
- * - when no scan is available yet it falls back to the plain dashed guide.
+ * - every detected sticker painted with its classified colour (Cubiq-style scanner).
  */
 function CameraGuide({
   aspect,
@@ -180,38 +197,20 @@ function CameraGuide({
   faded,
   cells,
   scanning,
-  box,
 }: {
   aspect: number;
   guide: LiveGuide;
   faded: boolean;
   cells: Partial<Record<Face, number[]>> | null;
   scanning: boolean;
-  box: CubeBox | null;
 }) {
   const faces = useMemo(() => facesForGuide(guide, aspect), [guide, aspect]);
+  const outline = useMemo(() => guideOutline(guide, aspect), [guide, aspect]);
   const h = 100 / aspect;
-  // Moving cube bounding box: subtle dashed rectangle + bold corner brackets.
-  const bbox = useMemo(() => {
-    if (!box) return null;
-    const bx = box.x * 100;
-    const by = box.y * h;
-    const bw = box.w * 100;
-    const bh = box.h * h;
-    const L = Math.min(6.5, bw * 0.22, bh * 0.22);
-    return {
-      bx,
-      by,
-      bw,
-      bh,
-      brackets: [
-        `M${bx} ${by + L} V${by} H${bx + L}`,
-        `M${bx + bw - L} ${by} H${bx + bw} V${by + L}`,
-        `M${bx + bw} ${by + bh - L} V${by + bh} H${bx + bw - L}`,
-        `M${bx + L} ${by + bh} H${bx} V${by + bh - L}`,
-      ].join(" "),
-    };
-  }, [box, h]);
+  const outlinePoints = useMemo(
+    () => outline.map(([x, y]) => `${(x * 100).toFixed(2)},${(y * h).toFixed(2)}`).join(" "),
+    [outline, h],
+  );
   const grid = useMemo(() => {
     const lines: { x1: number; y1: number; x2: number; y2: number }[] = [];
     for (const face of faces) {
@@ -263,6 +262,8 @@ function CameraGuide({
       preserveAspectRatio="none"
       aria-hidden="true"
     >
+      {/* Detection square: single clean outline around the cube's visible faces. */}
+      <polygon className="camera-outline" points={outlinePoints} />
       {faces.map((face) => {
         const quad = face.quad as Quad;
         const points = quad.map(([x, y]) => `${x * 100},${y * h}`).join(" ");
@@ -291,12 +292,6 @@ function CameraGuide({
           </text>
         );
       })}
-      {bbox && (
-        <g className={`camera-bbox ${faded ? "tracking" : ""}`}>
-          <rect x={bbox.bx} y={bbox.by} width={bbox.bw} height={bbox.bh} rx={1.4} />
-          <path d={bbox.brackets} />
-        </g>
-      )}
     </svg>
   );
 }
@@ -358,32 +353,29 @@ export function MobileCamera({ room }: { room: RoomApi }) {
   /** Cubiq-style live scanner readout shown over the video and baked into the preview. */
   const [scan, setScan] = useState<ScanState | null>(null);
   const [flash, setFlash] = useState<{ move: string; id: number } | null>(null);
-  /** Moving bounding box of the cube located in the frame (normalized 0..1). */
-  const [cubeBox, setCubeBox] = useState<CubeBox | null>(null);
+  /** Live summary (turns, pauses, rotations, TPS) shown on the phone and sent to the computer. */
+  const [camStats, setCamStats] = useState<CameraStats>(EMPTY_CAMERA_STATS);
+  const camStatsRef = useRef<CameraStats>(EMPTY_CAMERA_STATS);
+  /**
+   * Smoothed box of the cube located in the frame (normalized 0..1). It is not drawn as a
+   * rectangle: it is the internal tracker that keeps the detection square glued to the cube.
+   */
   const cubeBoxRef = useRef<CubeBox | null>(null);
-  const boxUiRef = useRef<CubeBox | null>(null);
-  const lastBoxPushRef = useRef(0);
+  /** Timestamp of the last manual drag/resize so automatic following does not fight it. */
+  const guideManualRef = useRef(-Infinity);
 
-  /** Publishes the smoothed box to the overlay (throttled so React does not re-render at camera fps). */
-  const pushBox = useCallback((next: CubeBox | null, force = false) => {
+  const pushBox = useCallback((next: CubeBox | null) => {
     cubeBoxRef.current = next;
-    const prev = boxUiRef.current;
-    if (next === prev) return;
-    if (!force && next && prev) {
-      const delta =
-        Math.abs(next.x - prev.x) + Math.abs(next.y - prev.y) + Math.abs(next.w - prev.w) + Math.abs(next.h - prev.h);
-      if (delta < 0.01) return;
-    }
-    const now = performance.now();
-    if (!force && next && prev && now - lastBoxPushRef.current < 85) return;
-    lastBoxPushRef.current = now;
-    boxUiRef.current = next;
-    setCubeBox(next);
   }, []);
 
   const clearBox = useCallback(() => {
-    pushBox(null, true);
-  }, [pushBox]);
+    cubeBoxRef.current = null;
+  }, []);
+
+  const resetCamStats = useCallback(() => {
+    camStatsRef.current = EMPTY_CAMERA_STATS;
+    setCamStats(EMPTY_CAMERA_STATS);
+  }, []);
 
   const pushScan = useCallback(
     (cells: Partial<Record<Face, number[]>>, matched: number, known: number, total: number) => {
@@ -437,11 +429,16 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       statusTextRef.current = text;
       setPhase(state);
       setStatus(text);
+      const stats = camStatsRef.current;
       const payload: CameraPeerStatus = {
         state,
         active: activeRef.current,
         calibrated: calibratedRef.current,
         moves: movesCountRef.current,
+        htm: stats.htm,
+        pauses: stats.pauses,
+        rotations: stats.rotations,
+        tps: stats.tps,
         lastMove: lastMoveRef.current,
         solved: solvedRef.current,
         message: extra?.message,
@@ -461,6 +458,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
   const commitGuide = useCallback((next: LiveGuide) => {
     const clamped = clampLiveGuide(next, aspectRef.current);
     guideRef.current = clamped;
+    guideManualRef.current = performance.now();
     setGuide(clamped);
     saveGuide(clamped);
     window.clearTimeout(guideTimerRef.current);
@@ -499,11 +497,12 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       setScan(null);
       setFlash(null);
       clearBox();
+      resetCamStats();
       if (videoRef.current) videoRef.current.srcObject = null;
       if (mountedRef.current) setActive(false);
       if (room.role === "camera" && room.status === "open") applyStatus("idle", nextText, { calibrated: false, moves: movesCountRef.current });
     },
-    [applyStatus, room.role, room.status, clearBox],
+    [applyStatus, room.role, room.status, clearBox, resetCamStats],
   );
 
   /*
@@ -599,12 +598,14 @@ export function MobileCamera({ room }: { room: RoomApi }) {
         const a = video.videoWidth / video.videoHeight;
         aspectRef.current = a;
         setAspect(a);
-        // Re-fit the saved guide to the real video aspect (portrait / landscape).
+        // Re-fit the saved guide to the real video aspect (portrait / landscape). A pristine
+        // default is only clamped in memory so the square can still snap onto the cube.
         const fitted = clampLiveGuide(guideRef.current, a);
         if (JSON.stringify(fitted) !== JSON.stringify(guideRef.current)) {
+          const keepSaved = hasSavedGuide() || guideManualRef.current > 0;
           guideRef.current = fitted;
           setGuide(fitted);
-          saveGuide(fitted);
+          if (keepSaved) saveGuide(fitted);
         }
       }
       const track = stream.getVideoTracks()[0];
@@ -622,12 +623,13 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       lastMoveRef.current = undefined;
       setMoves([]);
       clearScan();
+      resetCamStats();
       setActive(true);
       const sync = syncRef.current;
       applyStatus(
         sync ? "calibrating" : "idle",
         sync
-          ? "Solve en curso en el ordenador. Mantén el cubo quieto dentro del recuadro para calibrar."
+          ? "Solve en curso en el ordenador. Mantén el cubo quieto dentro del cuadrado de detección para calibrar."
           : "Cámara activa. Esperando a que pulses Start en el ordenador.",
         { calibrated: false, moves: 0, lastMove: null },
       );
@@ -660,7 +662,8 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     alignerRef.current?.dispose();
     clearScan();
     setMoves([]);
-    applyStatus("calibrating", "Seguimiento reiniciado. Mantén el cubo en la posición del scramble dentro del recuadro…", {
+    resetCamStats();
+    applyStatus("calibrating", "Seguimiento reiniciado. Mantén el cubo en la posición del scramble dentro del cuadrado de detección…", {
       calibrated: false,
       moves: 0,
       lastMove: null,
@@ -680,7 +683,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     runTokenRef.current++;
     alignerRef.current?.dispose();
     clearScan();
-    applyStatus("calibrating", "Recalibrando colores con el estado actual del cubo. Mantenlo quieto en el recuadro…", { calibrated: false });
+    applyStatus("calibrating", "Recalibrando colores con el estado actual del cubo. Mantenlo quieto en el cuadrado de detección…", { calibrated: false });
   };
 
   /* Tracking loop bound to the active solve sent by the computer. */
@@ -719,11 +722,12 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     scanRef.current = null;
     setScan(null);
     setMoves([]);
+    resetCamStats();
     applyStatus(
       "calibrating",
       guideChanged
-        ? "Recuadro ajustado. Mantén el cubo quieto dentro del nuevo recuadro (caras U, F y R) para calibrar los colores."
-        : "Solve iniciado en el ordenador. Coloca el cubo quieto dentro del recuadro (caras U, F y R visibles)…",
+        ? "Cuadrado ajustado. Mantén el cubo quieto dentro del nuevo cuadrado (caras U, F y R) para calibrar los colores."
+        : "Solve iniciado en el ordenador. Coloca el cubo quieto dentro del cuadrado de detección (caras U, F y R visibles)…",
       { calibrated: false, moves: 0, lastMove: null },
     );
 
@@ -735,6 +739,9 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     let boxLostFrames = 0;
     /** Box/guide pair captured when calibration locks; the guide follows the box relative to it. */
     let anchor: { box: CubeBox; guide: LiveGuide } | null = null;
+    /** Solve-relative move list used for the live summary (turns, pauses, rotations, TPS). */
+    const solveStartMs = performance.now();
+    const localMoves: MoveToken[] = [];
 
     const lockCalibration = (message: string, moves = movesCountRef.current) => {
       calibratedRef.current = true;
@@ -796,7 +803,8 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       if (!tr) return;
       const aspect = cw / ch;
 
-      // 1) Locate the cube in this frame: the bounding box follows it around the image.
+      // 1) Locate the cube in this frame: the hidden box drives the detection square that
+      //    follows it around the image (no rectangle is drawn over the camera).
       const rawBox = locateCubeBox(image);
       if (rawBox) {
         smoothedBox = smoothCubeBox(smoothedBox, rawBox);
@@ -898,6 +906,20 @@ export function MobileCamera({ room }: { room: RoomApi }) {
         lastMoveRef.current = last;
         setMoves((old) => [...old, ...result.moves]);
         flashMove(solved ? "✔" : last);
+        // Live summary: turns, pauses (gaps between detected turns), rotations and TPS.
+        const localT = Math.max(0, Math.round(now - solveStartMs));
+        for (const m of result.moves) localMoves.push({ move: m.move, t: localT, confidence: m.confidence });
+        const meta = analyzeMoves(localMoves, sync.event, Math.max(1, localT), sync.scramble);
+        const nextStats: CameraStats = {
+          htm: meta.htm,
+          pauses: meta.pauseCount,
+          longestPause: meta.longestPause,
+          rotations: meta.rotations,
+          tps: meta.tps,
+          doubles: meta.doubles,
+        };
+        camStatsRef.current = nextStats;
+        setCamStats(nextStats);
         // The laptop timestamps each move with its own clock; the phone time is not used.
         for (const m of result.moves) room.publishCameraMove(m.move, 0);
         applyStatus(
@@ -933,7 +955,9 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       scanKeyRef.current = "";
       scanRef.current = null;
       setScan(null);
-      pushBox(null, true);
+      pushBox(null);
+      setMoves([]);
+      resetCamStats();
       if (!guideRestartRef.current && activeRef.current && mountedRef.current && room.role === "camera" && room.status === "open") {
         applyStatus("idle", "Solve detenido en el ordenador. Listo para el siguiente: pulsa Start allí.", { calibrated: false });
       }
@@ -995,7 +1019,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
         }
         tries++;
         if (tries === 2) {
-          applyStatus("idle", "Cámara activa. Coloca el cubo con las caras U, F y R en el recuadro y pulsa Start en el ordenador.", { calibrated: false });
+          applyStatus("idle", "Cámara activa. Coloca el cubo con las caras U, F y R dentro del cuadrado de detección y pulsa Start en el ordenador.", { calibrated: false });
         }
         // Give up after a few tries: the tracking loop will fit the guide again on Start.
         if (tries >= 5) return;
@@ -1012,8 +1036,9 @@ export function MobileCamera({ room }: { room: RoomApi }) {
 
   /*
    * Idle cube locator: while the camera is on but no solve is running, keep locating the
-   * cube so the moving box (and the coloured scanner once pre-aligned) already follows it.
-   * The pre-alignment above uses this box as a hint, so Start begins with the guide on the cube.
+   * cube and carry the detection square with it, so the guide (and the coloured scanner
+   * once pre-aligned) already sits on the cube. The pre-alignment above uses the located
+   * box as a hint, so Start begins with the square already on the cube.
    */
   useEffect(() => {
     if (!active || room.cameraStart) return;
@@ -1024,6 +1049,13 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     let timer = 0;
     let smoothed: CubeBox | null = null;
     let lost = 0;
+    let anchor: { box: CubeBox; guide: LiveGuide } | null = null;
+    let followedGuide: LiveGuide | null = guideRef.current;
+    /**
+     * With an untouched guide (no saved or dragged framing) the square snaps onto the
+     * detected cube box; a user-adjusted guide keeps its shape and only follows the cube.
+     */
+    let snapping = !(guideManualRef.current > 0) && !hasSavedGuide();
     const tick = () => {
       if (stopped) return;
       if (syncRef.current || !activeRef.current) {
@@ -1034,13 +1066,49 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       if (image) {
         const raw = locateCubeBox(image);
         if (raw) {
-          smoothed = smoothCubeBox(smoothed, raw);
+          const tracked: CubeBox = smoothCubeBox(smoothed, raw) ?? raw;
+          smoothed = tracked;
           lost = 0;
-          pushBox(smoothed);
+          pushBox(tracked);
+          const aspectNow = image.width / image.height;
+          const manual = performance.now() - guideManualRef.current < 2500;
+          if (manual || (anchor && guideRef.current !== followedGuide)) {
+            // The user dragged the square or the pre-alignment fitted a new one: re-anchor
+            // and carry that exact shape with the cube from now on.
+            snapping = false;
+            anchor = { box: tracked, guide: guideRef.current };
+            followedGuide = guideRef.current;
+          } else {
+            let target: LiveGuide;
+            if (snapping) {
+              // Untouched guide: centre and size the detection square on the cube itself.
+              target = guideForBox(tracked, aspectNow);
+            } else {
+              if (!anchor) {
+                anchor = { box: tracked, guide: guideRef.current };
+                followedGuide = guideRef.current;
+              }
+              target = followGuide(anchor.guide, anchor.box, tracked, aspectNow);
+            }
+            const next = clampLiveGuide(blendGuide(guideRef.current, target, snapping ? 0.4 : 0.35), aspectNow);
+            const moved =
+              Math.abs(next.scale - guideRef.current.scale) > 0.0012 ||
+              Math.abs(next.dx - guideRef.current.dx) > 0.0006 ||
+              Math.abs(next.dy - guideRef.current.dy) > 0.0006;
+            if (moved) {
+              guideRef.current = next;
+              followedGuide = next;
+              setGuide(next);
+            }
+          }
         } else {
           lost++;
           if (lost >= 5) pushBox(null);
-          if (lost >= 14) smoothed = null;
+          if (lost >= 14) {
+            smoothed = null;
+            anchor = null;
+            followedGuide = null;
+          }
         }
       }
       timer = window.setTimeout(tick, 110);
@@ -1114,7 +1182,6 @@ export function MobileCamera({ room }: { room: RoomApi }) {
           guideToCalibration(guideRef.current, video.videoWidth / video.videoHeight),
           currentScan.cells,
           TRACK_N,
-          cubeBoxRef.current,
         );
       }
       const gen = ++generation;
@@ -1228,7 +1295,6 @@ export function MobileCamera({ room }: { room: RoomApi }) {
               faded={phase === "tracking" || phase === "lost"}
               cells={scan?.cells ?? null}
               scanning={phase === "calibrating"}
-              box={cubeBox}
             />
           )}
           {scanningBeam && <span className="camera-scan-beam" aria-hidden="true" />}
@@ -1259,7 +1325,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
           <div className={`camera-frame-tools ${canAdjustGuide ? "" : "locked"}`}>
             <label className="camera-frame-size">
               <span>
-                <Move size={13} /> Recuadro del cubo
+                <Move size={13} /> Cuadrado de detección
               </span>
               <input
                 type="range"
@@ -1268,7 +1334,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
                 step={0.01}
                 value={guide.scale}
                 disabled={!canAdjustGuide}
-                aria-label="Tamaño del recuadro"
+                aria-label="Tamaño del cuadrado de detección"
                 onChange={(e) => commitGuide({ ...guideRef.current, scale: Number(e.target.value) })}
               />
             </label>
@@ -1276,14 +1342,14 @@ export function MobileCamera({ room }: { room: RoomApi }) {
               className="btn ghost camera-frame-reset"
               onClick={() => commitGuide(DEFAULT_LIVE_GUIDE)}
               disabled={!canAdjustGuide}
-              title="Volver al recuadro centrado por defecto"
+              title="Volver al cuadrado de detección centrado por defecto"
             >
               <RotateCcw size={14} /> Centrar
             </button>
             <small>
               {canAdjustGuide
-                ? "Arrastra sobre la imagen para encajar el recuadro en las caras U (arriba), F (izquierda) y R (derecha) del cubo; los giros se leerán dentro de él."
-                : "El recuadro queda fijo mientras se detectan giros. Pulsa «Reiniciar seguimiento» para poder ajustarlo."}
+                ? "Arrastra sobre la imagen para encajar el cuadrado en las caras U (arriba), F (izquierda) y R (derecha) del cubo; después seguirá al cubo automáticamente."
+                : "El cuadrado sigue al cubo mientras se detectan giros. Pulsa «Reiniciar seguimiento» para poder ajustarlo a mano."}
             </small>
           </div>
         )}
@@ -1338,16 +1404,53 @@ export function MobileCamera({ room }: { room: RoomApi }) {
         <div className="camera-moves">
           <b>Movimientos detectados</b>
           <code>{moves.length ? moves.map((m) => m.move).join(" ") : "—"}</code>
+          <div className="metric-grid" aria-label="Resumen de giros, pausas y rotaciones">
+            <div className="metric">
+              <span className="metric-label">Giros</span>
+              <span className="metric-value">{camStats.htm}</span>
+            </div>
+            <div className="metric">
+              <span className="metric-label">Pausas</span>
+              <span className="metric-value">{camStats.pauses}</span>
+            </div>
+            <div className="metric">
+              <span className="metric-label">Pausa máx.</span>
+              <span className={`metric-value ${camStats.longestPause >= 1500 ? "warn" : ""}`}>
+                {camStats.longestPause > 0 ? formatMs(camStats.longestPause) : "—"}
+              </span>
+            </div>
+            <div className="metric">
+              <span className="metric-label">Rotaciones</span>
+              <span className="metric-value">{camStats.rotations}</span>
+            </div>
+            <div className="metric">
+              <span className="metric-label">TPS</span>
+              <span className="metric-value">{camStats.tps.toFixed(2)}</span>
+            </div>
+            <div className="metric">
+              <span className="metric-label">Dobles</span>
+              <span className="metric-value">{camStats.doubles}</span>
+            </div>
+          </div>
           <small>
             {moves.length} giros · scanner 3×3 {scan ? `· ${scan.matched}/${scan.total} pegatinas leídas` : "· esperando lectura"} ·{" "}
             {room.cameraStart ? `scramble sincronizado (${room.cameraStart.event.toUpperCase()})` : "sin solve activo"}
           </small>
         </div>
+        <CubeSimulation
+          n={3}
+          scramble={room.cameraStart?.scramble ?? ""}
+          appliedMoves={moves.map((m) => m.move)}
+          totalMoves={moves.length}
+          title="Simulación 3D en directo"
+          caption={room.cameraStart ? room.cameraStart.event.toUpperCase() : undefined}
+          compact
+        />
         <p className="camera-note">
-          No hace falta escribir el scramble en el teléfono: viaja automáticamente al pulsar Start en el ordenador. Antes de empezar, arrastra el recuadro (o cambia su tamaño)
-          hasta que las tres caras dibujadas encajen con las caras superior (U), frontal (F) y derecha (R) del cubo; el ajuste se guarda en este móvil. El scanner colorea cada
-          pegatina según el color detectado y muestra un aviso con cada giro; si el seguimiento se pierde, reorienta el cubo o pulsa «Reiniciar seguimiento». La detección visual
-          es experimental y puede necesitar correcciones.
+          No hace falta escribir el scramble en el teléfono: viaja automáticamente al pulsar Start en el ordenador. El cuadrado de detección sigue al cubo y puede arrastrarse
+          (o cambiarse de tamaño) hasta que las tres caras dibujadas encajen con las caras superior (U), frontal (F) y derecha (R) del cubo; el ajuste se guarda en este móvil. El
+          scanner colorea cada pegatina según el color detectado y muestra un aviso con cada giro; si el seguimiento se pierde, reorienta el cubo o pulsa «Reiniciar seguimiento».
+          La detección visual es experimental y puede necesitar correcciones.
         </p>
         <canvas ref={canvasRef} hidden />
         <canvas ref={frameCanvasRef} hidden />

@@ -728,7 +728,7 @@ export function ConnectPage({ connections, room, onGoSolve, toast }: ConnectPage
             </Faq>
             <Faq q="¿Cómo funciona la cámara del móvil como sensor?">
               En el ordenador entra en <b>Conectar</b>, elige <b>Soy la fuente</b> y conecta la sala. Escanea el QR o abre el enlace de cámara en el móvil: se unirá solo
-              como <b>Cámara</b>. Pulsa <b>Activar cámara</b> en el móvil y coloca el cubo centrado en el recuadro con las caras U, F y R visibles. Cuando el ordenador
+              como <b>Cámara</b>. Pulsa <b>Activar cámara</b> en el móvil y coloca el cubo centrado en el cuadrado de detección con las caras U, F y R visibles. Cuando el ordenador
               pulse Start, el scramble viaja al móvil, este calibra los colores y cada giro detectado aparece en el timer, el cubo 3D, el net 2D y el registro de
               movimientos. El seguimiento visual es experimental (3×3): si se pierde, recoloca el cubo y pulsa «Reiniciar seguimiento».
             </Faq>

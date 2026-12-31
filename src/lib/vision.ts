@@ -766,6 +766,16 @@ export function guideToCalibration(guide?: Partial<LiveGuide> | null, aspect = A
   return liveCameraCalibration(g.scale, g.dx, g.dy, aspect, g.rot, g.warp);
 }
 
+/**
+ * Outer hexagon of the three-face guide (the visible cube silhouette) in normalized frame
+ * coordinates. Drawn as the detection square/outline that follows the cube on the phone.
+ */
+export function guideOutline(guide?: Partial<LiveGuide> | null, aspect = ASPECT_REF): [number, number][] {
+  const g = clampLiveGuide(guide, aspect);
+  const verts = guideVertices(g);
+  return verts.slice(0, 6).map(([x, y]) => [0.5 + (x + g.dx) / aspect, 0.5 + y + g.dy]);
+}
+
 /* ------------------------------------------------------------------ */
 /* Live cube locator: moving bounding box that follows the cube       */
 /* ------------------------------------------------------------------ */

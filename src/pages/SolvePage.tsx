@@ -735,7 +735,7 @@ function cameraStatusText(state?: CameraPeerState, active = false, solved = fals
     case "tracking":
       return { short: "Analizando giros en vivo", long: "Detectando cada giro del cubo y enviándolo al timer.", tone: "on" };
     case "calibrating":
-      return { short: "Calibrando colores…", long: "Alinea el cubo dentro del recuadro del móvil y no lo muevas.", tone: "warn" };
+      return { short: "Calibrando colores…", long: "Alinea el cubo dentro del cuadrado de detección del móvil y no lo muevas.", tone: "warn" };
     case "lost":
       return {
         short: "Seguimiento perdido",

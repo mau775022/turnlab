@@ -75,4 +75,15 @@ describe("video export overlay", () => {
     expect(lines.title).toBe("3x3 · 0:05.50 / 0:12.25");
     expect(lines.moves).toBe("R6 R7 R8 R9 R10 R11 R12 R13 R14 R15 R16 R17 R18 R19  (20 movs)");
   });
+
+  it("appends turns, pauses, rotations and TPS when stats are provided", () => {
+    const lines = overlayLines({
+      elapsed: 2,
+      total: 8,
+      moves: ["R", "U", "x", "F2"],
+      eventLabel: "3x3",
+      stats: { htm: 3, pauses: 1, rotations: 1, tps: 1.5 },
+    });
+    expect(lines.moves).toBe("R U x F2  (4 movs) · 3 giros · 1 pausas · 1 rotaciones · 1.50 TPS");
+  });
 });

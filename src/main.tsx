@@ -6,6 +6,7 @@ import "./styles-solve.css";
 import "./styles-pages.css";
 import "./styles-connect.css";
 import "./styles-video.css";
+import "./styles-cube.css";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

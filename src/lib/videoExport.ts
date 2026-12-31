@@ -2,7 +2,7 @@
  * Client-side video clip export for Video Lab.
  *
  * Browsers cannot re-encode MP4 natively without WebCodecs, so the clip is rendered in
- * real time onto a canvas (video frames + optional time/moves overlay + cube box) whose
+ * real time onto a canvas (video frames + optional time/moves/stats overlay) whose
  * stream is recorded together with the video's own audio track through `MediaRecorder`.
  * The result is downloaded as MP4 (when the browser can record it) or WebM.
  */
@@ -87,11 +87,20 @@ export function formatClipClock(seconds: number): string {
   return `${m}:${pad2(whole)}.${pad2(cs)}`;
 }
 
+export interface ClipOverlayStats {
+  htm: number;
+  pauses: number;
+  rotations: number;
+  tps: number;
+}
+
 export interface ClipOverlayInfo {
   elapsed: number;
   total: number;
   moves?: string[];
   eventLabel?: string;
+  /** Optional solve summary (turns, pauses, rotations, TPS) appended to the moves line. */
+  stats?: ClipOverlayStats;
 }
 
 /** Text lines drawn over the exported frames when the overlay option is enabled. */
@@ -99,9 +108,12 @@ export function overlayLines(info: ClipOverlayInfo): { title: string; moves: str
   const title = `${formatClipClock(info.elapsed)} / ${formatClipClock(info.total)}`;
   const list = info.moves || [];
   const tail = list.slice(-14).join(" ");
+  const stats = info.stats
+    ? ` · ${info.stats.htm} giros · ${info.stats.pauses} pausas · ${info.stats.rotations} rotaciones · ${info.stats.tps.toFixed(2)} TPS`
+    : "";
   return {
     title: info.eventLabel ? `${info.eventLabel} · ${title}` : title,
-    moves: tail ? `${tail}  (${list.length} movs)` : "Sin giros detectados",
+    moves: tail ? `${tail}  (${list.length} movs)${stats}` : "Sin giros detectados",
   };
 }
 
@@ -113,8 +125,6 @@ export interface ExportVideoOptions {
   trim: boolean;
   filename: string;
   overlay: boolean;
-  /** Also draw the moving cube box detected in the exported frames. */
-  showBox?: boolean;
   overlayInfo?: Omit<ClipOverlayInfo, "elapsed" | "total">;
   maxWidth?: number;
   onProgress?: (fraction: number) => void;
@@ -126,8 +136,6 @@ export interface ExportVideoResult {
   filename: string;
   mime: string;
 }
-
-export type BoxLocator = (canvas: HTMLCanvasElement) => { x: number; y: number; w: number; h: number } | null;
 
 function waitForEvent(target: EventTarget, event: string, timeoutMs: number): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -176,38 +184,11 @@ function drawOverlay(ctx: CanvasRenderingContext2D, w: number, h: number, info: 
   ctx.fillText(lines.moves, pad, h - pad * 0.6);
 }
 
-function drawCubeBox(ctx: CanvasRenderingContext2D, w: number, h: number, box: { x: number; y: number; w: number; h: number }) {
-  const x = box.x * w;
-  const y = box.y * h;
-  const bw = box.w * w;
-  const bh = box.h * h;
-  const L = Math.min(bw, bh) * 0.22;
-  ctx.save();
-  ctx.strokeStyle = "rgba(198, 242, 78, 0.92)";
-  ctx.lineWidth = Math.max(2, w * 0.006);
-  ctx.lineJoin = "round";
-  ctx.beginPath();
-  ctx.moveTo(x, y + L);
-  ctx.lineTo(x, y);
-  ctx.lineTo(x + L, y);
-  ctx.moveTo(x + bw - L, y);
-  ctx.lineTo(x + bw, y);
-  ctx.lineTo(x + bw, y + L);
-  ctx.moveTo(x + bw, y + bh - L);
-  ctx.lineTo(x + bw, y + bh);
-  ctx.lineTo(x + bw - L, y + bh);
-  ctx.moveTo(x + L, y + bh);
-  ctx.lineTo(x, y + bh);
-  ctx.lineTo(x, y + bh - L);
-  ctx.stroke();
-  ctx.restore();
-}
-
 /**
  * Renders and records the selected clip in real time. Throws an `AbortError` when the
  * cancel signal fires, or an `Error` when the browser cannot record video.
  */
-export async function exportVideoClip(opts: ExportVideoOptions, locateBox?: BoxLocator): Promise<ExportVideoResult> {
+export async function exportVideoClip(opts: ExportVideoOptions): Promise<ExportVideoResult> {
   if (
     typeof MediaRecorder === "undefined" ||
     typeof HTMLCanvasElement === "undefined" ||
@@ -241,17 +222,6 @@ export async function exportVideoClip(opts: ExportVideoOptions, locateBox?: BoxL
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("No se pudo preparar el lienzo de exportación.");
 
-    // Small offscreen canvas used to locate the cube cheaply without touching the output.
-    let probe: HTMLCanvasElement | null = null;
-    let probeCtx: CanvasRenderingContext2D | null = null;
-    if (opts.showBox && locateBox) {
-      probe = document.createElement("canvas");
-      const ps = Math.min(1, 192 / vw);
-      probe.width = Math.max(32, Math.round(vw * ps));
-      probe.height = Math.max(32, Math.round(vh * ps));
-      probeCtx = probe.getContext("2d", { willReadFrequently: true });
-    }
-
     video.currentTime = bounds.start;
     await waitForEvent(video, "seeked", 8000);
 
@@ -281,9 +251,7 @@ export async function exportVideoClip(opts: ExportVideoOptions, locateBox?: BoxL
     });
 
     let stopping = false;
-    let lastBoxAt = 0;
     let lastReport = 0;
-    let box: { x: number; y: number; w: number; h: number } | null = null;
 
     const stop = () => {
       if (stopping) return;
@@ -304,16 +272,6 @@ export async function exportVideoClip(opts: ExportVideoOptions, locateBox?: BoxL
       const t = video.currentTime;
       const elapsed = Math.min(total, Math.max(0, t - bounds.start));
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      if (probe && probeCtx && locateBox && now - lastBoxAt > 120) {
-        lastBoxAt = now;
-        try {
-          probeCtx.drawImage(video, 0, 0, probe.width, probe.height);
-          box = locateBox(probe) || box;
-        } catch {
-          /* locating is best-effort */
-        }
-      }
-      if (opts.showBox && box) drawCubeBox(ctx, canvas.width, canvas.height, box);
       if (opts.overlay) drawOverlay(ctx, canvas.width, canvas.height, { ...(opts.overlayInfo || {}), elapsed, total });
       if (now - lastReport > 120) {
         lastReport = now;

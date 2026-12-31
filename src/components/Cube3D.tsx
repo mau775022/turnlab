@@ -112,6 +112,26 @@ function snapQuaternion(obj: THREE.Object3D) {
   obj.quaternion.setFromRotationMatrix(m);
 }
 
+/** Soft radial gradient used for the contact shadow under the cube. */
+function shadowTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement("canvas");
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    const g = ctx.createRadialGradient(128, 128, 8, 128, 128, 126);
+    g.addColorStop(0, "rgba(0, 0, 0, 0.62)");
+    g.addColorStop(0.45, "rgba(0, 0, 0, 0.34)");
+    g.addColorStop(0.8, "rgba(0, 0, 0, 0.08)");
+    g.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 256, 256);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 export const Cube3D = forwardRef<Cube3DHandle, Cube3DProps>(function Cube3D(
   { n, autoRotate = true, interactive = true, style, className, onMoveApplied },
   ref,
@@ -127,6 +147,7 @@ export const Cube3D = forwardRef<Cube3DHandle, Cube3DProps>(function Cube3D(
     controls: OrbitControls;
     world: THREE.Group;
     root: THREE.Group;
+    shadow: THREE.Mesh | null;
     cubies: Cubie[];
     queue: Task[];
     active: ActiveAnim | null;
@@ -139,12 +160,16 @@ export const Cube3D = forwardRef<Cube3DHandle, Cube3DProps>(function Cube3D(
     setN: (nextN: number) => void;
   } | null>(null);
 
-  const buildCube = (ctx: NonNullable<typeof inner.current>, size: number) => {
+  const buildCube = (ctx: NonNullable<typeof inner.current>, size: number, refit = true) => {
     // Remove old cubies and the temporary pivot.
     for (const c of ctx.cubies) ctx.root.remove(c.group);
     ctx.root.remove(ctx.tmpPivot);
     ctx.tmpPivot = new THREE.Group();
     ctx.root.add(ctx.tmpPivot);
+    if (ctx.shadow) {
+      ctx.scene.remove(ctx.shadow);
+      ctx.shadow = null;
+    }
     for (const d of ctx.disposables) {
       try {
         d.dispose();
@@ -156,19 +181,32 @@ export const Cube3D = forwardRef<Cube3DHandle, Cube3DProps>(function Cube3D(
     ctx.cubies = [];
 
     const half = (size - 1) / 2;
-    const bodyGeo = new RoundedBoxGeometry(0.975, 0.975, 0.975, 2, 0.075);
-    const bodyMat = new THREE.MeshStandardMaterial({ color: 0x0c0e14, roughness: 0.62, metalness: 0.15 });
-    const stickerGeo = roundedRectGeometry(0.86, 0.86, 0.1);
+    const bodyGeo = new RoundedBoxGeometry(0.975, 0.975, 0.975, 2, 0.085);
+    const bodyMat = new THREE.MeshStandardMaterial({ color: 0x0b0d13, roughness: 0.5, metalness: 0.22 });
+    const stickerGeo = roundedRectGeometry(0.87, 0.87, 0.11);
     const stickerMats = FACE_HEX.map(
       (hex) =>
         new THREE.MeshStandardMaterial({
           color: new THREE.Color(hex),
-          roughness: 0.36,
-          metalness: 0.02,
-          emissive: new THREE.Color(hex).multiplyScalar(0.055),
+          roughness: 0.3,
+          metalness: 0.0,
+          emissive: new THREE.Color(hex).multiplyScalar(0.07),
         }),
     );
     ctx.disposables.push(bodyGeo, bodyMat, stickerGeo, ...stickerMats);
+
+    // Soft contact shadow that grounds the cube and makes the 3D volume readable.
+    const shadowTex = shadowTexture();
+    const shadowGeo = new THREE.PlaneGeometry(1, 1);
+    const shadowMat = new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, depthWrite: false, opacity: 0.95 });
+    const shadow = new THREE.Mesh(shadowGeo, shadowMat);
+    shadow.rotation.x = -Math.PI / 2;
+    shadow.position.set(0.05 * size, -size / 2 - 0.62, -0.05 * size);
+    shadow.scale.set(size * 2.55, size * 2.55, 1);
+    shadow.renderOrder = -1;
+    ctx.scene.add(shadow);
+    ctx.shadow = shadow;
+    ctx.disposables.push(shadowTex, shadowGeo, shadowMat);
 
     const stickerOffset = 0.492;
     const addSticker = (group: THREE.Group, colorIndex: number, pos: [number, number, number], rot: [number, number, number]) => {
@@ -202,7 +240,7 @@ export const Cube3D = forwardRef<Cube3DHandle, Cube3DProps>(function Cube3D(
     ctx.world.quaternion.identity();
     ctx.root.position.set(0, 0, 0);
     ctx.root.rotation.set(0, 0, 0);
-    fitCamera(ctx, size);
+    if (refit) fitCamera(ctx, size);
   };
 
   const fitCamera = (ctx: NonNullable<typeof inner.current>, size: number) => {
@@ -231,6 +269,8 @@ export const Cube3D = forwardRef<Cube3DHandle, Cube3DProps>(function Cube3D(
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setClearColor(0x000000, 0);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.18;
     renderer.domElement.style.width = "100%";
     renderer.domElement.style.height = "100%";
     renderer.domElement.style.display = "block";
@@ -251,14 +291,14 @@ export const Cube3D = forwardRef<Cube3DHandle, Cube3DProps>(function Cube3D(
     controls.autoRotateSpeed = 0.55;
     controls.enabled = interactive;
 
-    scene.add(new THREE.AmbientLight(0xffffff, 1.15));
-    const keyLight = new THREE.DirectionalLight(0xffffff, 2.4);
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x1b2438, 0.95));
+    const keyLight = new THREE.DirectionalLight(0xffffff, 2.5);
     keyLight.position.set(6, 10, 8);
     scene.add(keyLight);
-    const fillLight = new THREE.DirectionalLight(0x9fb4ff, 0.9);
+    const fillLight = new THREE.DirectionalLight(0x9fb4ff, 0.75);
     fillLight.position.set(-7, -3, -6);
     scene.add(fillLight);
-    const rimLight = new THREE.DirectionalLight(0xffffff, 0.7);
+    const rimLight = new THREE.DirectionalLight(0xffffff, 1.05);
     rimLight.position.set(-4, 7, -8);
     scene.add(rimLight);
 
@@ -277,6 +317,7 @@ export const Cube3D = forwardRef<Cube3DHandle, Cube3DProps>(function Cube3D(
       controls,
       world,
       root,
+      shadow: null,
       cubies: [],
       queue: [],
       active: null,
@@ -470,6 +511,10 @@ export const Cube3D = forwardRef<Cube3DHandle, Cube3DProps>(function Cube3D(
       cancelAnimationFrame(ctx.raf);
       ro.disconnect();
       ctx.queue.length = 0;
+      if (ctx.shadow) {
+        scene.remove(ctx.shadow);
+        ctx.shadow = null;
+      }
       for (const d of ctx.disposables) {
         try {
           d.dispose();
@@ -532,8 +577,9 @@ export const Cube3D = forwardRef<Cube3DHandle, Cube3DProps>(function Cube3D(
         if (!ctx) return;
         ctx.queue.length = 0;
         ctx.active = null;
-        // Reset by rebuilding the solved cube, then apply everything instantly.
-        buildCube(ctx, ctx.n);
+        // Reset by rebuilding the solved cube, then apply everything instantly. The camera
+        // view is kept so a synced playback (video or camera) never snaps the user's orbit.
+        buildCube(ctx, ctx.n, false);
         ctx.queue.length = 0;
         ctx.active = null;
         for (const m of scramble) {

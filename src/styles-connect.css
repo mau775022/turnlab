@@ -685,10 +685,9 @@
 .camera-calib.faded line { stroke-opacity: .22; }
 .camera-calib.faded text { opacity: .55; }
 .camera-calib.faded .camera-sticker { fill-opacity: .74; }
-.camera-bbox rect { fill: none; stroke: rgba(198, 242, 78, .3); stroke-width: 1px; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
-.camera-bbox path { fill: none; stroke: rgba(198, 242, 78, .95); stroke-width: 2.4px; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; filter: drop-shadow(0 0 4px rgba(198, 242, 78, .45)); }
-.camera-bbox.tracking rect { stroke: rgba(198, 242, 78, .2); }
-.camera-bbox.tracking path { stroke: rgba(198, 242, 78, .62); }
+/* Detection square: the outer outline of the three visible faces, glued to the cube. */
+.camera-calib polygon.camera-outline { fill: none; stroke: rgba(198, 242, 78, .95); stroke-width: 2.2px; stroke-linejoin: round; vector-effect: non-scaling-stroke; filter: drop-shadow(0 0 4px rgba(198, 242, 78, .4)); transition: stroke-opacity .2s ease; }
+.camera-calib.faded polygon.camera-outline { stroke-opacity: .62; }
 .camera-scan-beam { position: absolute; left: 0; right: 0; top: 0; height: 16%; pointer-events: none; background: linear-gradient(180deg, transparent, rgba(198, 242, 78, .2) 55%, rgba(198, 242, 78, .72) 92%, transparent); mix-blend-mode: screen; animation: cameraScanBeam 1.35s ease-in-out infinite alternate; }
 @keyframes cameraScanBeam {
   from { transform: translateY(-8%); opacity: .55; }
@@ -717,6 +716,8 @@
 .camera-moves b { font-size: 12px; color: var(--text-1); }
 .camera-moves code { overflow-wrap: anywhere; color: var(--accent); min-height: 20px; font-size: 13px; }
 .camera-moves small, .camera-note { font-size: 11px; color: var(--text-3); }
+.camera-moves .metric-grid { margin: 2px 0; }
+.camera-moves .metric { background: rgba(255, 255, 255, .03); }
 .camera-note { margin: 0; line-height: 1.5; }
 .invite-box { display: flex; gap: 14px; align-items: center; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-2); }
 .invite-box img { flex: 0 0 auto; width: 124px; height: 124px; border-radius: 10px; background: #fff; padding: 4px; }

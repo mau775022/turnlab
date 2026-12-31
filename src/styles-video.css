@@ -669,11 +669,6 @@
   flex-wrap: wrap;
 }
 
-.calib-hint.box-hint {
-  top: 10px;
-  bottom: auto;
-}
-
 /* Right panel blocks */
 
 .editor-block {

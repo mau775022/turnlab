@@ -42,6 +42,7 @@ import {
   type FaceRawSamples,
 } from "../lib/vision";
 import { clipBounds, exportVideoClip } from "../lib/videoExport";
+import { CubeSimulation } from "../components/CubeSimulation";
 import { MoveStream } from "../components/Moves";
 
 interface VideoLabProps {
@@ -382,57 +383,6 @@ function seekVideo(video: HTMLVideoElement, t: number): Promise<void> {
   });
 }
 
-function bracketPath(ctx: CanvasRenderingContext2D, x: number, y: number, bw: number, bh: number, len: number): void {
-  ctx.beginPath();
-  ctx.moveTo(x, y + len);
-  ctx.lineTo(x, y);
-  ctx.lineTo(x + len, y);
-  ctx.moveTo(x + bw - len, y);
-  ctx.lineTo(x + bw, y);
-  ctx.lineTo(x + bw, y + len);
-  ctx.moveTo(x + bw, y + bh - len);
-  ctx.lineTo(x + bw, y + bh);
-  ctx.lineTo(x + bw - len, y + bh);
-  ctx.moveTo(x + len, y + bh);
-  ctx.lineTo(x, y + bh);
-  ctx.lineTo(x, y + bh - len);
-}
-
-/** Corner brackets around the detected cube, drawn over the video preview. */
-function drawBoxOverlay(ctx: CanvasRenderingContext2D, box: CubeBox, w: number, h: number): void {
-  const x = box.x * w;
-  const y = box.y * h;
-  const bw = box.w * w;
-  const bh = box.h * h;
-  const len = Math.max(8, Math.min(bw, bh) * 0.24);
-  ctx.save();
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-  ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
-  ctx.lineWidth = 6;
-  bracketPath(ctx, x, y, bw, bh, len);
-  ctx.stroke();
-  ctx.strokeStyle = "rgba(198, 242, 78, 0.95)";
-  ctx.lineWidth = 2.5;
-  bracketPath(ctx, x, y, bw, bh, len);
-  ctx.stroke();
-  if (bw > 64) {
-    const label = "CUBO";
-    ctx.font = "800 10px ui-sans-serif, system-ui, sans-serif";
-    const tw = ctx.measureText(label).width;
-    const ty = Math.max(18, y - 7);
-    ctx.fillStyle = "rgba(6, 9, 14, 0.8)";
-    ctx.beginPath();
-    ctx.roundRect(x, ty - 12, tw + 12, 17, 5);
-    ctx.fill();
-    ctx.fillStyle = "#c6f24e";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(label, x + (tw + 12) / 2, ty - 3.5);
-  }
-  ctx.restore();
-}
-
 function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast }: VideoEditorProps) {
   const cfg = getEvent(video.event);
   const n = cfg.n || 3;
@@ -444,10 +394,7 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
   const dragRef = useRef<DragTarget | null>(null);
   const cancelRef = useRef(false);
   const workCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const boxCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const boxRef = useRef<CubeBox | null>(null);
   const exportCancelRef = useRef({ cancelled: false });
-  const lastBoxLookupRef = useRef(0);
 
   const [aspect, setAspect] = useState(16 / 9);
   const [duration, setDuration] = useState(video.duration || 0);
@@ -470,8 +417,6 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
   const [movesText, setMovesText] = useState((video.analysisMoves || []).map((m) => m.move).join(" "));
   const [lostFrames, setLostFrames] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
-  const [liveBox, setLiveBox] = useState<CubeBox | null>(null);
-  const [showBox, setShowBox] = useState(true);
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
   const [exportTrim, setExportTrim] = useState(true);
@@ -520,11 +465,7 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    if (!calibrating) {
-      // Moving cube box: follows the cube on the current frame while previewing/playing.
-      if (showBox && liveBox) drawBoxOverlay(ctx, liveBox, w, h);
-      return;
-    }
+    if (!calibrating) return;
     // Dim outside, draw quads.
     faces.forEach((f, fi) => {
       const color = FACE_HEX[FACE_INDEX[f.face]] || "#fff";
@@ -570,50 +511,7 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
         ctx.stroke();
       });
     });
-  }, [faces, calibrating, sizeTick, frameTick, liveBox, showBox]);
-
-  /* ---------------- Moving cube box on the player ---------------- */
-  const locateCurrentFrame = useCallback(() => {
-    const v = videoRef.current;
-    if (!v || !v.videoWidth || !v.videoHeight) return;
-    let probe = boxCanvasRef.current;
-    if (!probe) {
-      probe = document.createElement("canvas");
-      boxCanvasRef.current = probe;
-    }
-    const w = 160;
-    const h = Math.max(32, Math.round((w * v.videoHeight) / v.videoWidth));
-    if (probe.width !== w || probe.height !== h) {
-      probe.width = w;
-      probe.height = h;
-    }
-    const ctx = probe.getContext("2d", { willReadFrequently: true });
-    if (!ctx) return;
-    try {
-      ctx.drawImage(v, 0, 0, w, h);
-      const raw = locateCubeBox(ctx.getImageData(0, 0, w, h));
-      if (raw) {
-        boxRef.current = smoothCubeBox(boxRef.current, raw, 0.35);
-        setLiveBox(boxRef.current);
-      }
-    } catch {
-      /* locating is best-effort */
-    }
-  }, []);
-
-  const maybeLocateCurrentFrame = useCallback(() => {
-    const now = performance.now();
-    if (now - lastBoxLookupRef.current < 130) return;
-    lastBoxLookupRef.current = now;
-    locateCurrentFrame();
-  }, [locateCurrentFrame]);
-
-  // After a seek / metadata load / leaving calibration, refresh the box on the visible frame.
-  useEffect(() => {
-    if (!showBox || calibrating) return;
-    const raf = requestAnimationFrame(() => locateCurrentFrame());
-    return () => cancelAnimationFrame(raf);
-  }, [showBox, calibrating, frameTick, locateCurrentFrame, duration]);
+  }, [faces, calibrating, sizeTick, frameTick]);
 
   /* ---------------- Pointer dragging of corners ---------------- */
   const pointerPos = (e: React.PointerEvent<HTMLCanvasElement>): [number, number] => {
@@ -724,8 +622,6 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
     setAnalyzing(true);
     setProgress(0);
     setLostFrames(null);
-    setLiveBox(null);
-    boxRef.current = null;
     setAnalysisInfo("Preparando el primer fotograma…");
     cancelRef.current = false;
     // Make sure calibration is stored before running.
@@ -759,8 +655,6 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
       const firstData = wctx.getImageData(0, 0, work.width, work.height);
       const firstBox = locateCubeBox(firstData);
       if (firstBox) trackedBox = smoothCubeBox(null, firstBox);
-      boxRef.current = trackedBox;
-      setLiveBox(trackedBox);
       const firstFaces = trackedBox ? followCalibration(faces, anchorBox, trackedBox) : faces;
       const rawFirst: FaceRawSamples = sampleCalibrationRGB(firstData, firstFaces, n);
       const palette = calibratePalette(n, firstFaces, scrambledState, rawFirst);
@@ -808,9 +702,6 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
           setMoves(detected);
           setMovesText(detected.map((m) => m.move).join(" "));
           setCurrentTime(v.currentTime);
-          boxRef.current = trackedBox;
-          setLiveBox(trackedBox);
-          setFrameTick((x) => x + 1);
           await new Promise((r) => setTimeout(r, 0));
         }
       }
@@ -821,14 +712,14 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
         setAnalysisInfo("");
       } else {
         const solvedAtEnd = tracker.state.isSolved();
+        const detectedMeta = analyzeMoves(detected, video.event, Math.max(1, Math.round((end - start) * 1000)), scramble);
+        const statsText = `${detectedMeta.htm} giros · ${detectedMeta.pauseCount} pausas · ${detectedMeta.rotations} rotaciones · ${detectedMeta.tps.toFixed(2)} TPS`;
         setProgress(1);
         setLostFrames(lostCount);
-        boxRef.current = trackedBox;
-        setLiveBox(trackedBox);
-        setFrameTick((x) => x + 1);
+        setCurrentTime(v.currentTime);
         setAnalysisInfo(
           detected.length > 0
-            ? `Listo: ${detected.length} movimientos detectados en ${(end - start).toFixed(1)} s.${solvedAtEnd ? " · Cubo resuelto ✔" : ""}`
+            ? `Listo: ${statsText} en ${(end - start).toFixed(1)} s.${solvedAtEnd ? " · Cubo resuelto ✔" : ""}`
             : "No se detectaron movimientos. Revisa la calibración o el scramble.",
         );
         onUpdateVideo(video.id, {
@@ -843,7 +734,7 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
           toast(
             "success",
             solvedAtEnd ? "Análisis completado · cubo resuelto" : "Análisis completado",
-            solvedAtEnd ? `${detected.length} movimientos detectados y el cubo queda resuelto.` : `${detected.length} movimientos detectados. Revisa y corrige si hace falta.`,
+            `${statsText}.${solvedAtEnd ? " El cubo queda resuelto." : " Revisa y corrige si hace falta."}`,
           );
         } else {
           toast("info", "Sin movimientos detectados", "La visión es experimental: ajusta las caras o corrige los giros a mano.");
@@ -960,6 +851,14 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
     }
   }, [visionCapable, moves, scramble, n]);
 
+  /* 3D simulation synced with the playhead: only the moves already reached are applied. */
+  const playStart = startMark >= 0 ? startMark : 0;
+  const playbackElapsed = Math.max(0, currentTime - playStart);
+  const visibleMoves = useMemo(
+    () => moves.filter((m) => m.t / 1000 <= playbackElapsed + 0.05).map((m) => m.move),
+    [moves, playbackElapsed],
+  );
+
   /* ---------------- Video clip export ---------------- */
   const exportBounds = useMemo(() => clipBounds(duration, startMark, endMark, exportTrim), [duration, startMark, endMark, exportTrim]);
 
@@ -983,19 +882,15 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
           trim: exportTrim,
           filename: video.name,
           overlay: exportOverlay,
-          showBox,
-          overlayInfo: { moves: moves.map((m) => m.move), eventLabel: cfg.short },
+          overlayInfo: {
+            moves: moves.map((m) => m.move),
+            eventLabel: cfg.short,
+            stats: computedMeta
+              ? { htm: computedMeta.htm, pauses: computedMeta.pauseCount, rotations: computedMeta.rotations, tps: computedMeta.tps }
+              : undefined,
+          },
           onProgress: (f) => setExportProgress(f),
           cancelSignal: exportCancelRef.current,
-        },
-        (canvas) => {
-          const ctx = canvas.getContext("2d", { willReadFrequently: true });
-          if (!ctx) return null;
-          try {
-            return locateCubeBox(ctx.getImageData(0, 0, canvas.width, canvas.height));
-          } catch {
-            return null;
-          }
         },
       );
       const url = URL.createObjectURL(result.blob);
@@ -1118,10 +1013,6 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
               playsInline
               preload="auto"
               onLoadedMetadata={onLoadedMetadata}
-              onLoadedData={() => {
-                setFrameTick((t) => t + 1);
-                if (!calibrating && showBox) maybeLocateCurrentFrame();
-              }}
               onDurationChange={() => {
                 const v = videoRef.current;
                 if (v && Number.isFinite(v.duration)) setDuration(v.duration);
@@ -1129,7 +1020,6 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
               }}
               onTimeUpdate={(e) => {
                 if (!calibrating) setCurrentTime(e.currentTarget.currentTime);
-                if (!calibrating && !analyzing && showBox) maybeLocateCurrentFrame();
               }}
               onSeeked={(e) => {
                 setCurrentTime(e.currentTarget.currentTime);
@@ -1149,12 +1039,19 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
                 <Eye size={13} /> Vista de calibración · pausa el video en un fotograma con el cubo quieto y bien visible
               </div>
             )}
-            {!calibrating && showBox && liveBox && (
-              <div className="calib-hint box-hint">
-                <Crosshair size={13} /> Recuadro del cubo en seguimiento
-              </div>
-            )}
           </div>
+
+          {/* 3D simulation synced with the video */}
+          {cfg.cubic && cfg.n && (
+            <CubeSimulation
+              n={cfg.n}
+              scramble={scramble}
+              appliedMoves={visibleMoves}
+              totalMoves={moves.length}
+              caption={`${fmtClock(playbackElapsed)} / ${fmtClock(duration_s)}`}
+              title="Simulación 3D"
+            />
+          )}
 
           {/* Marks */}
           <div className="marks-panel">
@@ -1211,6 +1108,38 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
             </div>
           </div>
 
+          {/* Turns, pauses and rotations summary */}
+          {computedMeta && moves.length > 0 && (
+            <div className="metric-grid" aria-label="Resumen de giros, pausas y rotaciones">
+              <div className="metric">
+                <span className="metric-label">Giros</span>
+                <span className="metric-value">{computedMeta.htm}</span>
+              </div>
+              <div className="metric">
+                <span className="metric-label">Pausas</span>
+                <span className="metric-value">{computedMeta.pauseCount}</span>
+              </div>
+              <div className="metric">
+                <span className="metric-label">Pausa máx.</span>
+                <span className={`metric-value ${computedMeta.longestPause >= 1500 ? "warn" : ""}`}>
+                  {computedMeta.longestPause > 0 ? formatMs(computedMeta.longestPause) : "—"}
+                </span>
+              </div>
+              <div className="metric">
+                <span className="metric-label">Rotaciones</span>
+                <span className="metric-value">{computedMeta.rotations}</span>
+              </div>
+              <div className="metric">
+                <span className="metric-label">TPS</span>
+                <span className="metric-value">{computedMeta.tps.toFixed(2)}</span>
+              </div>
+              <div className="metric">
+                <span className="metric-label">Dobles</span>
+                <span className="metric-value">{computedMeta.doubles}</span>
+              </div>
+            </div>
+          )}
+
           {/* Export clip */}
           <div className={`export-panel ${exporting ? "is-exporting" : ""}`}>
             <div className="export-head">
@@ -1227,11 +1156,7 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
                 </label>
                 <label className="check-inline">
                   <input type="checkbox" checked={exportOverlay} onChange={(e) => setExportOverlay(e.target.checked)} disabled={exporting} />
-                  <span>Tiempo y giros</span>
-                </label>
-                <label className="check-inline">
-                  <input type="checkbox" checked={showBox} onChange={(e) => setShowBox(e.target.checked)} disabled={exporting} />
-                  <span>Recuadro del cubo</span>
+                  <span>Tiempo, giros, pausas y rotaciones</span>
                 </label>
               </div>
               <div className="export-actions">
@@ -1454,10 +1379,13 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
               </div>
               <div className="save-facts">
                 <span>
-                  <b>{moves.length}</b> movimientos
+                  <b>{moves.length}</b> giros
                 </span>
                 <span>
                   <b>{computedMeta ? computedMeta.pauseCount : 0}</b> pausas
+                </span>
+                <span>
+                  <b>{computedMeta ? computedMeta.rotations : 0}</b> rotaciones
                 </span>
                 <span>
                   <b>{computedMeta ? computedMeta.tps.toFixed(2) : "0.00"}</b> TPS
