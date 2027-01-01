@@ -124,6 +124,29 @@
   color: var(--accent);
 }
 
+.cube-sim-readout {
+  position: absolute;
+  right: 10px;
+  top: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(var(--accent-rgb), 0.32);
+  background: rgba(6, 9, 14, 0.78);
+  backdrop-filter: blur(6px);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--text-1);
+  pointer-events: none;
+}
+
+.cube-sim-readout svg {
+  color: var(--accent);
+}
+
 .cube-sim-reset {
   position: absolute;
   right: 9px;

@@ -1,17 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  Box as BoxIcon,
   CheckCircle2,
   Crosshair,
   Download,
   Eye,
   Film,
+  ListVideo,
   Loader2,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
   Scissors,
+  SkipBack,
+  SkipForward,
   Sparkles,
   Square,
   Timer,
@@ -21,8 +29,8 @@ import {
   X,
 } from "lucide-react";
 import type { CalibrationFace, EventId, Face, MoveToken, Solve, VideoRecord } from "../../shared/types";
-import { analyzeMoves } from "../lib/analysis";
-import { FACE_HEX, FACE_INDEX, applyAlgToSolved } from "../lib/cubeState";
+import { analyzeMoves, solveSteps } from "../lib/analysis";
+import { FACE_HEX, FACE_INDEX, applyAlgToSolved, type CubeState } from "../lib/cubeState";
 import { EVENTS, getEvent } from "../lib/events";
 import { formatBytes, formatDateTime, formatMs, formatSolveTime, uid } from "../lib/format";
 import { tokenizeAlg } from "../lib/notation";
@@ -43,6 +51,7 @@ import {
 } from "../lib/vision";
 import { clipBounds, exportVideoClip } from "../lib/videoExport";
 import { CubeSimulation } from "../components/CubeSimulation";
+import { CubeThumb } from "../components/CubeThumb";
 import { MoveStream } from "../components/Moves";
 
 interface VideoLabProps {
@@ -64,6 +73,14 @@ function fmtClock(seconds: number): string {
   const m = Math.floor(seconds / 60);
   const s = seconds - m * 60;
   return `${m}:${s.toFixed(1).padStart(4, "0")}`;
+}
+
+/** Centisecond clock used by the Full solve player (0:03.56). */
+function fmtClock2(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) seconds = 0;
+  const m = Math.floor(seconds / 60);
+  const s = seconds - m * 60;
+  return `${m}:${s.toFixed(2).padStart(5, "0")}`;
 }
 
 function readVideoDuration(file: File): Promise<number> {
@@ -421,6 +438,9 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
   const [exportProgress, setExportProgress] = useState(0);
   const [exportTrim, setExportTrim] = useState(true);
   const [exportOverlay, setExportOverlay] = useState(true);
+  const [playing, setPlaying] = useState(false);
+  const [rate, setRate] = useState(1);
+  const stepListRef = useRef<HTMLDivElement>(null);
 
   const savedSolve = video.solveId ? solves.find((s) => s.id === video.solveId) : null;
 
@@ -851,13 +871,172 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
     }
   }, [visionCapable, moves, scramble, n]);
 
-  /* 3D simulation synced with the playhead: only the moves already reached are applied. */
+  /* ---------------- Full solve reconstruction ---------------- */
+
+  // The playhead is measured from the start mark (solve time = 0) and clamped to the solve.
   const playStart = startMark >= 0 ? startMark : 0;
-  const playbackElapsed = Math.max(0, currentTime - playStart);
-  const visibleMoves = useMemo(
-    () => moves.filter((m) => m.t / 1000 <= playbackElapsed + 0.05).map((m) => m.move),
+  const solveEnd = Math.max(playStart, endMark > startMark ? endMark : duration);
+  const playbackElapsed = Math.min(duration_s, Math.max(0, currentTime - playStart));
+  /** Moves already reached by the playhead (the 3D cube shows scramble + these moves). */
+  const appliedCount = useMemo(
+    () => moves.filter((m) => m.t / 1000 <= playbackElapsed + 0.05).length,
     [moves, playbackElapsed],
   );
+  const visibleMoves = useMemo(() => moves.slice(0, appliedCount).map((m) => m.move), [moves, appliedCount]);
+  const steps = useMemo(() => solveSteps(moves, video.event, scramble), [moves, video.event, scramble]);
+
+  /** Cube state at the end of every step (for the SVG thumbnails of the step list). */
+  const stepViews = useMemo(() => {
+    if (steps.length === 0) return [] as { step: (typeof steps)[number]; state: CubeState | null }[];
+    let state: CubeState | null = null;
+    if (cfg.cubic && cfg.n) {
+      try {
+        state = applyAlgToSolved(cfg.n, tokenizeAlg(scramble || ""));
+      } catch {
+        state = null;
+      }
+    }
+    const out: { step: (typeof steps)[number]; state: CubeState | null }[] = [];
+    let applied = 0;
+    for (const step of steps) {
+      if (state) {
+        while (applied < step.to && applied < moves.length) {
+          state.apply(moves[applied].move);
+          applied++;
+        }
+        out.push({ step, state: state.clone() });
+      } else {
+        out.push({ step, state: null });
+      }
+    }
+    return out;
+  }, [steps, moves, scramble, cfg.cubic, cfg.n]);
+
+  /** Step that contains the last applied move (first step before any move). */
+  const activeStepIndex = useMemo(() => {
+    if (steps.length === 0) return -1;
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const s = steps[i];
+      if (appliedCount > s.from && appliedCount <= s.to) return i;
+    }
+    return appliedCount === 0 ? 0 : steps.length - 1;
+  }, [steps, appliedCount]);
+
+  // Keep the active step visible inside the step list (scrolls only the list, not the page).
+  useEffect(() => {
+    const list = stepListRef.current;
+    if (!list || activeStepIndex < 0) return;
+    const el = list.querySelector<HTMLElement>(`[data-step="${activeStepIndex}"]`);
+    if (!el) return;
+    const top = el.offsetTop;
+    const bottom = top + el.offsetHeight;
+    if (top < list.scrollTop + 4 || bottom > list.scrollTop + list.clientHeight - 4) {
+      const target = Math.max(0, top - (list.clientHeight - el.offsetHeight) / 2);
+      list.scrollTo({ top: target, behavior: "smooth" });
+    }
+  }, [activeStepIndex]);
+
+  // Smooth playhead while the video plays and stop exactly at the end mark.
+  useEffect(() => {
+    if (!playing) return;
+    let raf = 0;
+    let last = -1;
+    const tick = () => {
+      const v = videoRef.current;
+      if (!v) return;
+      if (!v.paused) {
+        const stopAt = Math.min(solveEnd, Number.isFinite(v.duration) && v.duration > 0 ? v.duration : solveEnd);
+        if (v.currentTime >= stopAt - 0.004) {
+          v.pause();
+          if (v.currentTime > stopAt + 0.002) v.currentTime = stopAt;
+        }
+      }
+      if (Math.abs(v.currentTime - last) > 0.012) {
+        last = v.currentTime;
+        setCurrentTime(v.currentTime);
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [playing, solveEnd]);
+
+  useEffect(() => {
+    const v = videoRef.current;
+    if (v) v.playbackRate = rate;
+  }, [rate]);
+
+  /** Moves the playhead to `elapsed` seconds (solve time) and pauses. */
+  const seekSolve = (elapsed: number, pause = true) => {
+    const v = videoRef.current;
+    if (!v || analyzing) return;
+    if (pause) v.pause();
+    const total = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : duration;
+    const target = Math.max(0, Math.min(playStart + Math.max(0, Math.min(duration_s, elapsed)), Math.max(0, total - 0.002)));
+    v.currentTime = target;
+    setCurrentTime(target);
+  };
+
+  const togglePlay = () => {
+    const v = videoRef.current;
+    if (!v || analyzing || calibrating || duration_s <= 0) return;
+    if (!v.paused) {
+      v.pause();
+      return;
+    }
+    // At the end (or outside the solve) start over from the beginning of the solve.
+    if (currentTime >= playStart + duration_s - 0.03 || currentTime < playStart - 0.01) {
+      v.currentTime = playStart;
+      setCurrentTime(playStart);
+    }
+    v.playbackRate = rate;
+    void v.play().catch(() => {});
+  };
+
+  /** Pauses on the move that leaves exactly `count` applied moves. */
+  const seekMoveCount = (count: number) => {
+    const k = Math.max(0, Math.min(moves.length, count));
+    seekSolve(k === 0 ? 0 : moves[k - 1].t / 1000);
+  };
+
+  const stepMoves = (delta: number) => {
+    if (moves.length === 0) {
+      seekSolve(delta < 0 ? 0 : duration_s);
+      return;
+    }
+    seekMoveCount(appliedCount + delta);
+  };
+
+  /** Elapsed solve time at which a step starts (its first move). */
+  const stepStartElapsed = (index: number): number => {
+    const s = steps[index];
+    if (!s || s.from >= moves.length) return 0;
+    return moves[s.from].t / 1000;
+  };
+
+  const selectStep = (index: number) => {
+    const s = steps[index];
+    if (!s || s.from >= moves.length) return;
+    seekSolve(moves[s.from].t / 1000);
+  };
+
+  const goStep = (dir: -1 | 1) => {
+    if (steps.length === 0) {
+      seekSolve(dir < 0 ? 0 : duration_s);
+      return;
+    }
+    const cur = Math.max(0, activeStepIndex);
+    if (dir > 0) {
+      if (cur + 1 < steps.length) selectStep(cur + 1);
+      else seekSolve(duration_s);
+      return;
+    }
+    // Like a media player: restart the current step unless we are already at its very start.
+    const atStepStart = playbackElapsed - stepStartElapsed(cur) < 0.4;
+    if (atStepStart && cur > 0) selectStep(cur - 1);
+    else if (cur === 0 && atStepStart) seekSolve(0);
+    else selectStep(cur);
+  };
 
   /* ---------------- Video clip export ---------------- */
   const exportBounds = useMemo(() => clipBounds(duration, startMark, endMark, exportTrim), [duration, startMark, endMark, exportTrim]);
@@ -916,6 +1095,9 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
   };
 
   /* ---------------- Render ---------------- */
+  const fillPct = duration_s > 0 ? Math.min(100, Math.max(0, (playbackElapsed / duration_s) * 100)) : 0;
+  const currentMoveIndex = appliedCount > 0 ? appliedCount - 1 : -1;
+
   return (
     <section className="card editor-card" style={{ "--event-accent": cfg.accent } as React.CSSProperties}>
       <header className="editor-head">
@@ -947,9 +1129,22 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
         </div>
       </header>
 
-      <div className="editor-layout">
-        {/* ---------- Left: player ---------- */}
-        <div className="editor-left">
+      {/* ---------- Full solve reconstruction: video + live cube + steps ---------- */}
+      <div className={`recon ${steps.length === 0 ? "no-steps" : ""}`}>
+        <div className="recon-head">
+          <span className="recon-title">
+            <span className="recon-title-icon" aria-hidden="true">
+              <Play size={10} fill="currentColor" />
+            </span>
+            Full solve
+          </span>
+          <span className="recon-sub">
+            {steps.length > 0
+              ? "Reconstrucción giro a giro · toca una fase o un paso para saltar a su inicio"
+              : "Reproduce el solve con el cubo 3D sincronizado"}
+          </span>
+        </div>
+        <div className="recon-main">
           <div className={`calib-bar ${calibrating ? "on" : ""}`}>
             <div className="calib-bar-text">
               <Crosshair size={15} />
@@ -1005,54 +1200,230 @@ function VideoEditor({ video, solves, onUpdateVideo, onSaveSolve, onClose, toast
             </div>
           </div>
 
-          <div className={`player-wrap ${calibrating ? "calibrating" : ""}`} ref={wrapRef} style={{ aspectRatio: `${aspect}` }}>
-            <video
-              ref={videoRef}
-              src={video.url}
-              controls={!calibrating}
-              playsInline
-              preload="auto"
-              onLoadedMetadata={onLoadedMetadata}
-              onDurationChange={() => {
-                const v = videoRef.current;
-                if (v && Number.isFinite(v.duration)) setDuration(v.duration);
-                if (v && v.videoWidth && v.videoHeight) setAspect(v.videoWidth / v.videoHeight);
-              }}
-              onTimeUpdate={(e) => {
-                if (!calibrating) setCurrentTime(e.currentTarget.currentTime);
-              }}
-              onSeeked={(e) => {
-                setCurrentTime(e.currentTarget.currentTime);
-                setFrameTick((t) => t + 1);
-              }}
-            />
-            <canvas
-              ref={canvasRef}
-              className={`calib-canvas ${calibrating ? "active" : ""}`}
-              onPointerDown={onPointerDown}
-              onPointerMove={onPointerMove}
-              onPointerUp={onPointerUp}
-              onPointerCancel={onPointerUp}
-            />
-            {calibrating && (
-              <div className="calib-hint">
-                <Eye size={13} /> Vista de calibración · pausa el video en un fotograma con el cubo quieto y bien visible
+          <div className={`recon-stage ${cfg.cubic && cfg.n ? "" : "solo-video"}`}>
+            <div className="recon-pane recon-video-pane">
+              <div
+                className={`player-wrap ${calibrating ? "calibrating" : ""}`}
+                ref={wrapRef}
+                style={{ aspectRatio: `${aspect}`, "--video-aspect": aspect } as React.CSSProperties}
+              >
+                <video
+                  ref={videoRef}
+                  src={video.url}
+                  controls={false}
+                  playsInline
+                  preload="auto"
+                  onClick={() => {
+                    if (!calibrating) togglePlay();
+                  }}
+                  onLoadedMetadata={onLoadedMetadata}
+                  onDurationChange={() => {
+                    const v = videoRef.current;
+                    if (v && Number.isFinite(v.duration)) setDuration(v.duration);
+                    if (v && v.videoWidth && v.videoHeight) setAspect(v.videoWidth / v.videoHeight);
+                  }}
+                  onTimeUpdate={(e) => {
+                    if (!calibrating) setCurrentTime(e.currentTarget.currentTime);
+                  }}
+                  onSeeked={(e) => {
+                    setCurrentTime(e.currentTarget.currentTime);
+                    setFrameTick((t) => t + 1);
+                  }}
+                  onPlay={() => setPlaying(true)}
+                  onPause={() => setPlaying(false)}
+                  onEnded={() => setPlaying(false)}
+                />
+                <canvas
+                  ref={canvasRef}
+                  className={`calib-canvas ${calibrating ? "active" : ""}`}
+                  onPointerDown={onPointerDown}
+                  onPointerMove={onPointerMove}
+                  onPointerUp={onPointerUp}
+                  onPointerCancel={onPointerUp}
+                />
+                {calibrating && (
+                  <div className="calib-hint">
+                    <Eye size={13} /> Vista de calibración · pausa el video en un fotograma con el cubo quieto y bien visible
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {cfg.cubic && cfg.n && (
+              <div className="recon-pane recon-cube-pane">
+                <CubeSimulation
+                  className="recon-sim"
+                  n={cfg.n}
+                  scramble={scramble}
+                  appliedMoves={visibleMoves}
+                  totalMoves={moves.length}
+                  caption={`${fmtClock(playbackElapsed)} / ${fmtClock(duration_s)}`}
+                  readout={playbackElapsed.toFixed(2)}
+                  title="Simulación 3D"
+                />
               </div>
             )}
           </div>
 
-          {/* 3D simulation synced with the video */}
-          {cfg.cubic && cfg.n && (
-            <CubeSimulation
-              n={cfg.n}
-              scramble={scramble}
-              appliedMoves={visibleMoves}
-              totalMoves={moves.length}
-              caption={`${fmtClock(playbackElapsed)} / ${fmtClock(duration_s)}`}
-              title="Simulación 3D"
-            />
-          )}
+          <div className="recon-controls">
+            <div className="recon-status">
+              <span className="recon-clock mono">
+                <b>{fmtClock2(playbackElapsed)}</b> / {fmtClock2(duration_s)}
+              </span>
+              <span className="recon-movecount mono">
+                Giro {appliedCount} / {moves.length}
+              </span>
+            </div>
+            <div className="recon-scrub">
+              <div className="recon-ticks" aria-hidden="true">
+                {steps.map((s, i) => {
+                  const t = s.from < moves.length ? moves[s.from].t / 1000 : duration_s;
+                  const pct = duration_s > 0 ? Math.min(100, Math.max(0, (t / duration_s) * 100)) : 0;
+                  return <span key={i} className={`recon-tick ${i === activeStepIndex ? "on" : ""}`} style={{ left: `${pct}%` }} />;
+                })}
+              </div>
+              <input
+                type="range"
+                className="recon-range"
+                min={0}
+                max={Math.max(0.01, duration_s)}
+                step={0.01}
+                value={Math.min(duration_s, playbackElapsed)}
+                disabled={analyzing || duration_s <= 0}
+                onChange={(e) => seekSolve(Number(e.target.value))}
+                style={{ "--fill": `${fillPct}%` } as React.CSSProperties}
+                aria-label="Posición del solve"
+              />
+            </div>
+            {steps.length > 0 && (
+              <div className="recon-chips" role="tablist" aria-label="Fases del solve">
+                {steps.map((s, i) => (
+                  <button
+                    key={`${s.name}-${i}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={i === activeStepIndex}
+                    className={`recon-chip ${i === activeStepIndex ? "on" : ""} ${i < activeStepIndex ? "passed" : ""}`}
+                    onClick={() => selectStep(i)}
+                    disabled={analyzing}
+                    title={`${s.name} · ${s.moves.length} giros`}
+                  >
+                    {s.name}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="recon-transport">
+              <span className="recon-transport-side" />
+              <div className="recon-transport-main">
+                <button type="button" className="recon-tbtn" onClick={() => seekSolve(0)} title="Volver al inicio" aria-label="Volver al inicio">
+                  <RotateCcw size={16} />
+                </button>
+                <button type="button" className="recon-tbtn" onClick={() => goStep(-1)} disabled={analyzing} title="Fase anterior" aria-label="Fase anterior">
+                  <SkipBack size={16} />
+                </button>
+                <button type="button" className="recon-tbtn" onClick={() => stepMoves(-1)} disabled={analyzing} title="Giro anterior" aria-label="Giro anterior">
+                  <ArrowLeft size={18} />
+                </button>
+                <button
+                  type="button"
+                  className="recon-play"
+                  onClick={togglePlay}
+                  disabled={analyzing || calibrating || duration_s <= 0}
+                  title={playing ? "Pausa" : "Reproducir"}
+                  aria-label={playing ? "Pausa" : "Reproducir"}
+                >
+                  {playing ? <Pause size={19} fill="currentColor" /> : <Play size={19} fill="currentColor" />}
+                </button>
+                <button type="button" className="recon-tbtn" onClick={() => stepMoves(1)} disabled={analyzing} title="Giro siguiente" aria-label="Giro siguiente">
+                  <ArrowRight size={18} />
+                </button>
+                <button type="button" className="recon-tbtn" onClick={() => goStep(1)} disabled={analyzing} title="Fase siguiente" aria-label="Fase siguiente">
+                  <SkipForward size={16} />
+                </button>
+              </div>
+              <label className="recon-speed-wrap">
+                <select
+                  className="recon-speed"
+                  value={rate}
+                  onChange={(e) => setRate(Number(e.target.value))}
+                  aria-label="Velocidad de reproducción"
+                >
+                  {[0.25, 0.5, 0.75, 1, 1.5, 2, 3].map((r) => (
+                    <option key={r} value={r}>
+                      {r}x
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          </div>
+        </div>
 
+        {stepViews.length > 0 && (
+          <aside className="recon-steps" aria-label="Pasos del solve">
+            <header className="recon-steps-head">
+              <span className="recon-steps-title">
+                <ListVideo size={14} /> Pasos del solve
+              </span>
+              <span className="recon-steps-meta">
+                {steps.length} {steps.length === 1 ? "fase" : "fases"} · {moves.length} giros
+              </span>
+            </header>
+            <div className="recon-step-list" ref={stepListRef}>
+              {stepViews.map(({ step, state }, i) => {
+                const active = i === activeStepIndex;
+                return (
+                  <button
+                    key={`${step.name}-${i}`}
+                    type="button"
+                    data-step={i}
+                    className={`recon-step ${active ? "active" : ""} ${step.to <= appliedCount ? "done" : ""}`}
+                    onClick={() => selectStep(i)}
+                    disabled={analyzing}
+                    aria-current={active ? "step" : undefined}
+                  >
+                    <span className="recon-step-thumb">
+                      {state ? <CubeThumb state={state} size={62} /> : <BoxIcon size={22} />}
+                    </span>
+                    <span className="recon-step-body">
+                      <span className="recon-step-head">
+                        <b className="recon-step-name">{step.name}</b>
+                        {step.detail && <span className="recon-step-badge">{step.detail}</span>}
+                        <span className="recon-step-count">{step.moves.length} giros</span>
+                      </span>
+                      <span className="recon-step-alg">
+                        {step.moves.length === 0 ? (
+                          <span className="recon-token empty">—</span>
+                        ) : (
+                          step.moves.map((m, j) => {
+                            const gi = step.from + j;
+                            const cls = gi === currentMoveIndex ? "cur" : gi < currentMoveIndex ? "done" : "";
+                            return (
+                              <span key={j} className={`recon-token ${cls}`}>
+                                {m.move}
+                              </span>
+                            );
+                          })
+                        )}
+                      </span>
+                      {step.moves.length > 0 && (
+                        <span className="recon-step-time mono">
+                          {fmtClock2(step.moves[0].t / 1000)} – {fmtClock2(step.moves[step.moves.length - 1].t / 1000)}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </aside>
+        )}
+      </div>
+
+      <div className="editor-layout">
+        {/* ---------- Left: tools ---------- */}
+        <div className="editor-left">
           {/* Marks */}
           <div className="marks-panel">
             <div className="mark-row">

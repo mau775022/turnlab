@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MoveToken, Penalty, Solve } from "../shared/types";
-import { PAUSE_THRESHOLD_MS, analyzeMoves, detectPhases, isCrossDone, isSolveComplete } from "../src/lib/analysis";
+import { PAUSE_THRESHOLD_MS, analyzeMoves, detectPhases, isCrossDone, isSolveComplete, solveSteps } from "../src/lib/analysis";
 import { applyAlgToSolved } from "../src/lib/cubeState";
 import { averageOfN, effectiveMs, improvementMs, rollingAverages, sessionStats, solvesToCsv, sortByDate } from "../src/lib/stats";
 import { formatMs, formatSolveTime, formatTotalMs, parseTimeInput } from "../src/lib/format";
@@ -209,5 +209,108 @@ describe("Move analysis", () => {
   it("cross predicate is false on a scrambled cube and true on a solved one", () => {
     expect(isCrossDone(applyAlgToSolved(3, []))).toBe(true);
     expect(isCrossDone(applyAlgToSolved(3, ["R", "U"]))).toBe(false);
+  });
+});
+
+describe("solveSteps (Full solve reconstruction)", () => {
+  const SUNE = "R U R' U R U2 R'";
+  const T_PERM = "R U R' U' R' F R2 U' R' U' R U R' F'";
+
+  /** Builds a scramble (inverse of `alg`) and timed moves for `alg`. */
+  function fromAlg(alg: string) {
+    const tokens = alg.trim().split(/\s+/);
+    const inverse = tokens
+      .slice()
+      .reverse()
+      .map((t) => (t.endsWith("'") ? t.slice(0, -1) : t.endsWith("2") ? t : `${t}'`));
+    const list = tokens.map((move, i) => ({ move, t: (i + 1) * 200 }));
+    return { scramble: inverse.join(" "), moves: list };
+  }
+
+  function expectPartition(steps: ReturnType<typeof solveSteps>, moves: { move: string; t: number }[]) {
+    if (moves.length === 0) {
+      expect(steps).toEqual([]);
+      return;
+    }
+    expect(steps.length).toBeGreaterThan(0);
+    expect(steps[0].from).toBe(0);
+    expect(steps[steps.length - 1].to).toBe(moves.length);
+    for (let i = 0; i < steps.length; i++) {
+      const s = steps[i];
+      expect(s.to).toBeGreaterThan(s.from);
+      expect(s.moves.length).toBe(s.to - s.from);
+      expect(s.moves.map((m) => m.move)).toEqual(moves.slice(s.from, s.to).map((m) => m.move));
+      if (i > 0) expect(s.from).toBe(steps[i - 1].to);
+    }
+  }
+
+  it("returns no steps without moves", () => {
+    expect(solveSteps([], "333", "R U")).toEqual([]);
+  });
+
+  it("splits a CFOP solve into Cross, OLL and PLL", () => {
+    const { scramble, moves: list } = fromAlg(`R U F' L D2 ${SUNE} ${T_PERM}`);
+    const steps = solveSteps(list, "333", scramble);
+    expect(steps.map((s) => s.name)).toEqual(["Cross", "OLL", "PLL"]);
+    expect(steps.map((s) => s.kind)).toEqual(["cross", "oll", "pll"]);
+    expect(steps[0].moves.map((m) => m.move)).toEqual(["R", "U", "F'", "L", "D2"]);
+    expect(steps[1].moves.map((m) => m.move)).toEqual(SUNE.split(" "));
+    expect(steps[2].moves.map((m) => m.move)).toEqual(T_PERM.split(" "));
+    expectPartition(steps, list);
+  });
+
+  it("lists OLL and PLL even when the first two layers start solved", () => {
+    const { scramble, moves: list } = fromAlg(`${SUNE} ${T_PERM}`);
+    const steps = solveSteps(list, "333", scramble);
+    expect(steps.map((s) => s.name)).toEqual(["OLL", "PLL"]);
+    expect(steps[0].from).toBe(0);
+    expectPartition(steps, list);
+  });
+
+  it("names F2L steps after the solved slot and keeps the partition", () => {
+    const { scramble, moves: list } = fromAlg(
+      "R' U F D2 L R U R' U' R U R' U' R U R' U' F' U F U R U' R' U' F' U F R U R' U R U2 R' R U R' U' R' F R2 U' R' U' R U R' F'",
+    );
+    const steps = solveSteps(list, "333", scramble);
+    expect(steps.map((s) => s.name)).toEqual(["Cross", "F2L 4", "OLL", "PLL"]);
+    expect(steps[1].kind).toBe("f2l");
+    expect(steps[1].detail).toMatch(/^Par (FR|FL|BR|BL)$/);
+    expectPartition(steps, list);
+  });
+
+  it("uses a single Solución step when no phase is reached", () => {
+    const list = [
+      { move: "R", t: 500 },
+      { move: "U", t: 900 },
+    ];
+    const steps = solveSteps(list, "333", "F D L2");
+    expect(steps).toHaveLength(1);
+    expect(steps[0]).toMatchObject({ name: "Solución", kind: "all", from: 0, to: 2 });
+    expectPartition(steps, list);
+  });
+
+  it("appends a Final step for a solve that does not finish", () => {
+    const { scramble, moves: list } = fromAlg(`R U F' L D2 ${SUNE}`);
+    const partial = list.slice(0, -2);
+    const steps = solveSteps(partial, "333", scramble);
+    expect(steps.map((s) => s.name)).toEqual(["Cross", "Final"]);
+    expect(steps[1].moves).toHaveLength(partial.length - 5);
+    expectPartition(steps, partial);
+  });
+
+  it("detects 2x2 PBL and treats non-cubic events as a single step", () => {
+    const { scramble, moves: list } = fromAlg(T_PERM);
+    const steps = solveSteps(list, "222", scramble);
+    expect(steps.map((s) => s.name)).toEqual(["PBL"]);
+    expectPartition(steps, list);
+
+    const minx = [
+      { move: "R++", t: 100 },
+      { move: "U--", t: 500 },
+    ];
+    const flat = solveSteps(minx, "minx", "");
+    expect(flat).toHaveLength(1);
+    expect(flat[0].name).toBe("Solución");
+    expect(flat[0].moves).toHaveLength(2);
   });
 });

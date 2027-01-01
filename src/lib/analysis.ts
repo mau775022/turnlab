@@ -271,6 +271,133 @@ export function analyzeMoves(
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* Solve reconstruction steps ("Full solve" view)                      */
+/* ------------------------------------------------------------------ */
+
+export type SolveStepKind = "cross" | "f2l" | "oll" | "pll" | "layer" | "pbl" | "centers" | "final" | "all";
+
+export interface SolveStep {
+  /** Display name: "Cross", "F2L 1", "OLL", "PLL", "Cara", "PBL", "Centros", "Final" or "Solución". */
+  name: string;
+  kind: SolveStepKind;
+  /** Optional short note, for example the F2L slot solved by this step. */
+  detail?: string;
+  /** Index of the first move of the step in the original move list (inclusive). */
+  from: number;
+  /** Index after the last move of the step (exclusive). */
+  to: number;
+  /** Moves of the step, in order. */
+  moves: MoveToken[];
+}
+
+const F2L_SLOTS = ["FR", "FL", "BR", "BL"] as const;
+
+/**
+ * Splits a solve into contiguous steps so the reconstruction view can list each algorithm
+ * separately: Cross, F2L 1…4, OLL and PLL for CFOP; Cara, OLL and PBL for 2x2; Centros for
+ * bigger cubes. Steps never overlap and, together, cover every move exactly once.
+ */
+export function solveSteps(moves: MoveToken[], eventId: EventId, scramble: string): SolveStep[] {
+  if (moves.length === 0) return [];
+  const cfg = getEvent(eventId);
+  const n = cfg.n;
+  const steps: SolveStep[] = [];
+  let cursor = 0;
+  const push = (name: string, kind: SolveStepKind, to: number, detail?: string) => {
+    steps.push({ name, kind, detail, from: cursor, to, moves: moves.slice(cursor, to) });
+    cursor = to;
+  };
+
+  let state: CubeState | null = null;
+  if (n && cfg.phase !== "none") {
+    try {
+      state = applyAlgToSolved(n, tokenizeAlg(scramble || ""));
+    } catch {
+      state = null;
+    }
+  }
+  if (!state) {
+    push("Solución", "all", moves.length);
+    return steps;
+  }
+
+  if (cfg.phase === "cfop" && n === 3) {
+    let crossDone = isCrossDone(state);
+    const initialSlots = solvedF2LSlots(state);
+    let slotsPrev: Record<string, boolean> = { ...initialSlots };
+    let f2lSolved = F2L_SLOTS.filter((slot) => initialSlots[slot]).length;
+    let ollDone = isOLLDone(state);
+    let pllDone = state.isSolved();
+    for (let i = 0; i < moves.length; i++) {
+      state.apply(moves[i].move);
+      const at = i + 1;
+      const crossNow = !crossDone && isCrossDone(state);
+      let newly: string[] = [];
+      if (crossDone || crossNow) {
+        const slots = solvedF2LSlots(state);
+        newly = F2L_SLOTS.filter((slot) => slots[slot] && !slotsPrev[slot]);
+        if (newly.length > 0) {
+          slotsPrev = { ...slots };
+          f2lSolved = F2L_SLOTS.filter((slot) => slots[slot]).length;
+        }
+      }
+      const ollNow = !ollDone && isOLLDone(state);
+      const pllNow = !pllDone && state.isSolved();
+      // Name the step after the earliest milestone this move completed (a move that solves
+      // several milestones at once still produces a single step).
+      if (crossNow) {
+        push("Cross", "cross", at);
+      } else if (newly.length > 0) {
+        push(`F2L ${f2lSolved}`, "f2l", at, newly.length === 1 ? `Par ${newly[0]}` : `Pares ${newly.join(" y ")}`);
+      } else if (ollNow) {
+        push("OLL", "oll", at);
+      } else if (pllNow) {
+        push("PLL", "pll", at);
+      }
+      if (crossNow) crossDone = true;
+      if (ollNow) ollDone = true;
+      if (pllNow) pllDone = true;
+    }
+  } else if (cfg.phase === "222") {
+    let layerDone = isFirstLayer2x2(state);
+    let ollDone = isOLL2x2(state);
+    let pblDone = state.isSolved();
+    for (let i = 0; i < moves.length; i++) {
+      state.apply(moves[i].move);
+      const at = i + 1;
+      const layerNow = !layerDone && isFirstLayer2x2(state);
+      const ollNow = !ollDone && isOLL2x2(state);
+      const pblNow = !pblDone && state.isSolved();
+      if (layerNow) {
+        push("Cara", "layer", at);
+      } else if (ollNow) {
+        push("OLL", "oll", at);
+      } else if (pblNow) {
+        push("PBL", "pbl", at);
+      }
+      if (layerNow) layerDone = true;
+      if (ollNow) ollDone = true;
+      if (pblNow) pblDone = true;
+    }
+  } else if (cfg.phase === "centers") {
+    let centersReached = centersDone(state);
+    for (let i = 0; i < moves.length && !centersReached; i++) {
+      state.apply(moves[i].move);
+      if (centersDone(state)) {
+        centersReached = true;
+        push("Centros", "centers", i + 1);
+      }
+    }
+  }
+
+  if (cursor < moves.length) {
+    if (cursor === 0) push("Solución", "all", moves.length);
+    else push("Final", "final", moves.length);
+  }
+  return steps;
+}
+
 /** Total number of tokens that count as moves (excludes rotations). */
 export function countTurns(moves: MoveToken[], eventId: EventId): number {
   return analyzeMoves(moves, eventId, 1000, "").htm;

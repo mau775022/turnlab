@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from "react";
-import { Box as BoxIcon, CheckCircle2, RotateCcw } from "lucide-react";
+import { Box as BoxIcon, CheckCircle2, RotateCcw, Timer } from "lucide-react";
 import { applyAlgToSolved } from "../lib/cubeState";
 import { tokenizeAlg } from "../lib/notation";
 import { Cube3D, type Cube3DHandle } from "./Cube3D";
@@ -15,6 +15,8 @@ export interface CubeSimulationProps {
   title?: string;
   /** Small right-aligned caption in the header (for example the video clock). */
   caption?: string;
+  /** Live timer readout overlaid on the stage (for example the solve time at the playhead). */
+  readout?: string;
   autoRotate?: boolean;
   interactive?: boolean;
   compact?: boolean;
@@ -33,6 +35,7 @@ export function CubeSimulation({
   totalMoves,
   title = "Simulación 3D",
   caption,
+  readout,
   autoRotate = false,
   interactive = true,
   compact = false,
@@ -99,6 +102,12 @@ export function CubeSimulation({
           <div className="cube-sim-move">
             <span>Último giro</span>
             <code>{lastMove}</code>
+          </div>
+        )}
+        {readout && (
+          <div className="cube-sim-readout mono" aria-label="Tiempo del solve">
+            <Timer size={12} />
+            <span>{readout}</span>
           </div>
         )}
         <button
