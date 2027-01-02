@@ -11,10 +11,13 @@ import {
 import {
   Bluetooth,
   Camera,
+  Check,
   CheckCircle2,
   ChevronDown,
+  CircleAlert,
   Copy,
   Flag,
+  FlipHorizontal2,
   Hand,
   Keyboard,
   Pause,
@@ -25,6 +28,8 @@ import {
   RotateCcw,
   ScanLine,
   Shuffle,
+  SlidersHorizontal,
+  Sparkles,
   Square,
   Timer as TimerIcon,
   Usb,
@@ -32,13 +37,15 @@ import {
   Zap,
 } from "lucide-react";
 import type { EventId, MoveToken, Penalty, Session, Solve, SolveMeta } from "../../shared/types";
-import type { CameraPeerState, CameraPeerStatus } from "../lib/bridge";
+import type { CameraCommand, CameraCommandEvent, CameraLockState, CameraPeerStatus } from "../lib/bridge";
 import type { MirrorState } from "../hooks/useRoom";
 import type { HoldPhase } from "../hooks/useHoldStart";
 import type { Settings } from "../hooks/useSettings";
 import { INSPECTION_MS, type TimerPhase } from "../hooks/useSolver";
 import { analyzeMoves } from "../lib/analysis";
-import { applyAlgToSolved } from "../lib/cubeState";
+import { FACE_HEX, applyAlgToSolved } from "../lib/cubeState";
+import { COLOR_NAMES } from "../lib/color";
+import { SCAN_ORDER as SCAN_FACE_ORDER, nextColor, type CubeScanPayload } from "../lib/cubeScan";
 import type { EventConfig } from "../lib/events";
 import { getEvent } from "../lib/events";
 import { formatMs, formatSolveTime, parseManualTimeInput } from "../lib/format";
@@ -669,7 +676,7 @@ export function SolvePage(props: SolvePageProps) {
                 </span>
                 <div className="side-conn-text">
                   <b>Cámara móvil · {camera?.name || "conectada"}</b>
-                  <span>{cameraStatusText(camera?.status?.state, Boolean(camera?.status?.active), Boolean(camera?.status?.solved)).short}</span>
+                  <span>{cameraStatusText(camera?.status).short}</span>
                 </div>
                 <button className="btn ghost sm" onClick={onOpenConnect}>
                   Gestionar
@@ -699,6 +706,7 @@ export function SolvePage(props: SolvePageProps) {
             onOpenFinal={lastSolve ? () => onOpenSolve(lastSolve) : undefined}
             cameraConnected={cameraConnected}
             cameraState={camera?.status?.state}
+            cameraScanning={camera?.status?.cube?.source === "scan" && Boolean(camera?.status?.active)}
             cameraLastMove={camera?.status?.lastMove}
           />
         </div>
@@ -725,25 +733,55 @@ export interface LiveCameraInfo {
   status: CameraPeerStatus | null;
   frame: string | null;
   name?: string;
+  /** Latest command relayed from the room (nonce changes on every command). */
+  command?: CameraCommandEvent | null;
+  /** Sends a control command to the phone camera. */
+  sendCommand?: (command: CameraCommand) => void;
 }
 
-function cameraStatusText(state?: CameraPeerState, active = false, solved = false): { short: string; long: string; tone: "on" | "warn" | "off" } {
+const CUBE_FACE_ORDER = ["U", "R", "F", "D", "L", "B"] as const;
+/** Net order: U L F on the top row, R B D below. */
+const EDIT_FACES = ["U", "L", "F", "R", "B", "D"] as const;
+
+function cameraStatusText(st?: CameraPeerStatus | null): { short: string; long: string; tone: "on" | "warn" | "off" } {
+  const state = st?.state;
+  const active = Boolean(st?.active);
+  const solved = Boolean(st?.solved);
+  const scan = st?.cube?.source === "scan" ? st.cube : null;
+  if (scan && active && !solved) {
+    const done = scan.scan?.done?.length ?? 0;
+    if (scan.complete && scan.valid) {
+      return { short: "Escaneo completo · listo para aplicar", long: "Revisa las caras, corrige cualquier celda dudosa y pulsa «Aplicar escaneo».", tone: "on" };
+    }
+    if (scan.complete) {
+      return { short: "Escaneo inconsistente", long: scan.summary || scan.errors[0] || "Revisa las celdas marcadas antes de aplicar el estado.", tone: "warn" };
+    }
+    return {
+      short: `Escaneando caras (${done}/6)`,
+      long: scan.scan?.target
+        ? `Muestra la cara ${scan.scan.target} completa dentro del cuadrado del móvil; el centro identifica la cara.`
+        : "Muestra cada cara completa dentro del cuadrado del móvil; el centro identifica la cara.",
+      tone: "warn",
+    };
+  }
   if (solved && state === "tracking") {
     return { short: "¡Cubo resuelto! ✔", long: "La cámara leyó el estado resuelto del cubo.", tone: "on" };
   }
   switch (state) {
     case "tracking":
-      return { short: "Analizando giros en vivo", long: "Detectando cada giro del cubo y enviándolo al timer.", tone: "on" };
+      return { short: "Analizando giros en vivo", long: "La orientación se ajusta sola y cada giro se confirma con histéresis antes de enviarse al timer.", tone: "on" };
+    case "no_cube":
+      return { short: "Sin cubo en cámara", long: "Coloca el cubo con las caras U, F y R dentro del cuadrado del móvil. No se pinta ni se muta nada hasta que la presencia sea estable.", tone: "warn" };
+    case "low_confidence":
+      return { short: "Baja confianza · esperando lectura estable", long: "Mantén el cubo quieto, enfocado y sin reflejos fuertes; se necesitan varios frames consecutivos.", tone: "warn" };
+    case "paused_resync":
+      return { short: "Pausa · resync", long: "Se conserva el último estado válido. Reorienta el cubo y pulsa «Resync», o «Reiniciar» para volver al scramble.", tone: "warn" };
     case "calibrating":
-      return { short: "Calibrando colores…", long: "Alinea el cubo dentro del cuadrado de detección del móvil y no lo muevas.", tone: "warn" };
+      return { short: "Alineando el cubo…", long: "Alinea el cubo dentro del cuadrado de detección del móvil y no lo muevas: la orientación se ajusta sola.", tone: "warn" };
     case "lost":
-      return {
-        short: "Seguimiento perdido",
-        long: "Reorienta el cubo en el móvil (caras U, F y R visibles) o pulsa «Reiniciar seguimiento» allí.",
-        tone: "warn",
-      };
+      return { short: "Seguimiento perdido", long: "Pulsa «Resync» para recuperar el estado guardado o «Reiniciar» para empezar desde el scramble.", tone: "warn" };
     case "unsupported":
-      return { short: "Cámara no disponible", long: "Revisa el permiso de cámara y que la página se abra por HTTPS.", tone: "off" };
+      return { short: "Cámara no disponible", long: st?.message || "Revisa el permiso de cámara del móvil y que la página se abra por HTTPS.", tone: "off" };
     case "idle":
       return active
         ? { short: "Cámara activa · esperando Start", long: "Pulsa Start aquí: el scramble se enviará al móvil y empezará a analizar el cubo.", tone: "on" }
@@ -753,14 +791,86 @@ function cameraStatusText(state?: CameraPeerState, active = false, solved = fals
   }
 }
 
+function lockBadge(lock?: CameraLockState): { label: string; tone: "on" | "warn" | "off" } {
+  if (lock === "LOCKED") return { label: "LOCKED", tone: "on" };
+  if (lock === "LOW_CONFIDENCE") return { label: "LOW_CONFIDENCE", tone: "warn" };
+  return { label: "NO_CUBE", tone: "off" };
+}
+
+/** Quick per-sticker editor: click a cell to cycle its colour (or paint with the pen). */
+function CubeEditor({
+  cube,
+  pen,
+  disabled,
+  onCorrect,
+}: {
+  cube: CubeScanPayload;
+  pen: number;
+  disabled: boolean;
+  onCorrect: (face: string, index: number, color: number) => void;
+}) {
+  const n = cube.n;
+  const size = n * n;
+  const doubtful = useMemo(() => new Set(cube.d), [cube.d]);
+  return (
+    <div className="cube-editor" role="group" aria-label="Editor manual de pegatinas">
+      {EDIT_FACES.map((face) => {
+        const f = CUBE_FACE_ORDER.indexOf(face);
+        return (
+          <div key={face} className={`cube-editor-face f-${face}`}>
+            <span className="cube-editor-label">{face}</span>
+            <div className="cube-editor-grid" style={{ gridTemplateColumns: `repeat(${n}, 1fr)` }}>
+              {Array.from({ length: size }, (_, i) => {
+                const g = f * size + i;
+                const ch = cube.s[g] ?? "x";
+                const color = ch >= "0" && ch <= "5" ? Number(ch) : -1;
+                const doubt = doubtful.has(g) || color < 0;
+                return (
+                  <button
+                    key={i}
+                    type="button"
+                    className={`cube-editor-cell${doubt ? " doubtful" : ""}`}
+                    style={{ background: color >= 0 ? FACE_HEX[color] : undefined }}
+                    disabled={disabled}
+                    title={`${face}${i + 1} · ${color >= 0 ? COLOR_NAMES[color] : "desconocido"}${doubt ? " (dudosa)" : ""}`}
+                    aria-label={`Corregir pegatina ${face}${i + 1}${doubt ? ", dudosa" : ""}`}
+                    onClick={() => onCorrect(face, i, pen >= 0 ? pen : nextColor(color))}
+                  >
+                    {color < 0 ? "?" : ""}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function CameraSensorCard({ camera, onOpenConnect }: { camera?: LiveCameraInfo; onOpenConnect: () => void }) {
   const st = camera?.status;
   const active = Boolean(st?.active);
-  const info = cameraStatusText(st?.state, active, Boolean(st?.solved));
+  const info = cameraStatusText(st);
   const name = st?.name || camera?.name;
+  const send = camera?.sendCommand;
+  const cube = st?.cube;
+  const scanning = cube?.source === "scan" && active;
+  const lock = lockBadge(st?.lock);
+  const confidence = Math.max(0, Math.min(1, st?.confidence ?? 0));
+  const [pen, setPen] = useState(-1);
+  const canSend = Boolean(send && active);
+  const paused = st?.state === "paused_resync" || st?.state === "lost";
+  const liveLabel = scanning ? "ESCANEO" : st?.state === "tracking" ? "EN VIVO" : paused ? "PAUSA" : active ? "CÁMARA" : "EN ESPERA";
+  const scanDone = cube?.scan?.done ?? "";
+  const scanTarget = cube?.scan?.target;
+  const sendCmd = (cmd: CameraCommand) => {
+    if (send) send(cmd);
+  };
+  const correct = (face: string, index: number, color: number) => sendCmd({ cmd: "correct", face, index, color });
   return (
     <section className={`card camera-sensor-card tone-${info.tone}`}>
-      <div className="camera-sensor-preview">
+      <div className={`camera-sensor-preview${st?.mirror ? " mirrored" : ""}`}>
         {camera?.frame ? (
           <img src={camera.frame} alt="Vista en directo de la cámara móvil" />
         ) : (
@@ -770,8 +880,14 @@ function CameraSensorCard({ camera, onOpenConnect }: { camera?: LiveCameraInfo; 
           </span>
         )}
         <span className={`camera-sensor-live ${active ? "on" : ""}`}>
-          <i /> {st?.state === "tracking" ? "EN VIVO" : active ? "CÁMARA" : "EN ESPERA"}
+          <i /> {liveLabel}
         </span>
+        {active && (
+          <span className={`camera-sensor-lock ${lock.tone}`} title="Estado de presencia del cubo (debounced)">
+            {lock.label} · {Math.round(confidence * 100)}%
+          </span>
+        )}
+        {st?.mirror && <span className="camera-sensor-mirror">ESPEJO</span>}
       </div>
       <div className="camera-sensor-meta">
         <div className="camera-sensor-title">
@@ -781,7 +897,7 @@ function CameraSensorCard({ camera, onOpenConnect }: { camera?: LiveCameraInfo; 
           <b>Cámara móvil{name ? ` · ${name}` : ""}</b>
         </div>
         <p className={`camera-sensor-state tone-${info.tone}`}>{info.short}</p>
-        <p className="camera-sensor-desc">{st?.message && st.state === "unsupported" ? st.message : info.long}</p>
+        <p className="camera-sensor-desc">{st?.state === "unsupported" && st.message ? st.message : info.long}</p>
         <div className="camera-sensor-tags">
           <span className="tag">
             <ScanLine size={12} /> {st?.moves ?? 0} giros
@@ -796,12 +912,157 @@ function CameraSensorCard({ camera, onOpenConnect }: { camera?: LiveCameraInfo; 
               <CheckCircle2 size={12} /> resuelto
             </span>
           )}
+          {st?.profile && <span className="tag">perfil {st.profile}</span>}
+          {typeof st?.doubtful === "number" && st.doubtful > 0 && active && (
+            <span className="tag warn">
+              <CircleAlert size={12} /> {st.doubtful} dudosas
+            </span>
+          )}
           {!active && <span className="tag">cámara inactiva</span>}
         </div>
+        {active && (
+          <div className="camera-sensor-meter" aria-label="Confianza de presencia">
+            <span className={`camera-sensor-meter-fill tone-${lock.tone}`} style={{ width: `${Math.round(confidence * 100)}%` }} />
+          </div>
+        )}
       </div>
-      <button className="btn ghost sm" onClick={onOpenConnect}>
-        Gestionar
-      </button>
+
+      {active && (
+        <div className="camera-sensor-controls">
+          <div className="camera-sensor-btnrow">
+            {paused ? (
+              <>
+                <button className="btn primary sm" onClick={() => sendCmd({ cmd: "resync" })} disabled={!canSend} title="Comprobar el cubo contra el último estado válido">
+                  <RefreshCw size={13} /> Resync
+                </button>
+                <button className="btn ghost sm" onClick={() => sendCmd({ cmd: "resume" })} disabled={!canSend} title="Reanudar conservando el último estado válido">
+                  <Play size={13} /> Reanudar
+                </button>
+              </>
+            ) : (
+              <button
+                className="btn ghost sm"
+                onClick={() => sendCmd({ cmd: "pause" })}
+                disabled={!canSend || st?.state === "idle" || scanning}
+                title="Pausar el seguimiento conservando el último estado válido"
+              >
+                <Pause size={13} /> Pausa
+              </button>
+            )}
+            <button className="btn ghost sm" onClick={() => sendCmd({ cmd: "restart" })} disabled={!canSend || st?.state === "idle"} title="Reiniciar el seguimiento desde el scramble">
+              <RotateCcw size={13} /> Reiniciar
+            </button>
+            <button
+              className={`btn ghost sm${st?.mirror ? " active" : ""}`}
+              onClick={() => sendCmd({ cmd: "mirror", on: !st?.mirror })}
+              disabled={!canSend}
+              title="Espejar solo la vista previa; el análisis no cambia"
+            >
+              <FlipHorizontal2 size={13} /> Espejo {st?.mirror ? "sí" : "no"}
+            </button>
+          </div>
+          {st?.cameras && st.cameras.length > 0 && (
+            <label className="camera-sensor-pick">
+              <Camera size={13} />
+              <span>Cámara</span>
+              <select
+                value={st.cameraIndex ?? 0}
+                disabled={!canSend}
+                aria-label="Selector de cámara del móvil"
+                onChange={(e) => sendCmd({ cmd: "camera", index: Number(e.target.value) })}
+              >
+                {st.cameras.map((cam, i) => (
+                  <option key={cam.id || i} value={i}>
+                    {cam.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {scanning ? (
+            <div className="camera-sensor-scan">
+              <div className="camera-sensor-scan-faces">
+                {SCAN_FACE_ORDER.map((face) => (
+                  <button
+                    key={face}
+                    type="button"
+                    className={`scan-face-chip${scanDone.includes(face) ? " done" : ""}${scanTarget === face ? " current" : ""}`}
+                    disabled={!canSend}
+                    title={`Reescanear la cara ${face}`}
+                    onClick={() => sendCmd({ cmd: "scan-target", face })}
+                  >
+                    {scanDone.includes(face) ? <Check size={11} /> : null}
+                    {face}
+                  </button>
+                ))}
+                <button type="button" className="scan-face-chip auto" disabled={!canSend} title="Detección automática por el color del centro" onClick={() => sendCmd({ cmd: "scan-target", face: null })}>
+                  Auto
+                </button>
+              </div>
+              {cube?.summary && <p className={`camera-sensor-scan-msg${cube.complete && cube.valid ? " ok" : ""}`}>{cube.summary}</p>}
+              {cube?.errors.slice(0, 2).map((err, i) => (
+                <p key={i} className="camera-sensor-scan-err">
+                  {err}
+                </p>
+              ))}
+              <div className="camera-sensor-btnrow">
+                <button className="btn primary sm" onClick={() => sendCmd({ cmd: "scan", action: "apply" })} disabled={!canSend || !cube?.complete || !cube?.valid} title="Adoptar el estado escaneado como estado inicial">
+                  <Check size={13} /> Aplicar escaneo
+                </button>
+                <button className="btn ghost sm" onClick={() => sendCmd({ cmd: "scan", action: "cancel" })} disabled={!canSend}>
+                  <X size={13} /> Cancelar
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="camera-sensor-btnrow">
+              <button className="btn ghost sm" onClick={() => sendCmd({ cmd: "scan", action: "start" })} disabled={!canSend || st?.state === "idle"} title="Leer las 6 caras para fijar el estado inicial sin depender del scramble">
+                <ScanLine size={13} /> Escanear 6 caras
+              </button>
+              <button className="btn ghost sm" onClick={() => sendCmd({ cmd: "profile", action: "auto" })} disabled={!canSend} title="Auto-calibrar el perfil CIELAB con los centros visibles">
+                <Sparkles size={13} /> Auto-color
+              </button>
+              <button className="btn ghost sm" onClick={() => sendCmd({ cmd: "profile", action: "reset" })} disabled={!canSend} title="Volver al perfil estándar WCA">
+                <SlidersHorizontal size={13} /> Perfil estándar
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {active && cube && cube.source === "tracker" && cube.s.length === 6 * cube.n * cube.n && (
+        <details className="camera-sensor-editor" open={cube.d.length > 0}>
+          <summary>
+            <SlidersHorizontal size={13} /> Editor manual por pegatina
+            {cube.d.length > 0 ? <span className="tag warn">{cube.d.length} dudosas</span> : <span className="tag ok">sin dudas</span>}
+          </summary>
+          <div className="cube-editor-pens" role="group" aria-label="Color de corrección">
+            <button type="button" className={`cube-editor-pen${pen < 0 ? " on" : ""}`} onClick={() => setPen(-1)} title="Un clic avanza al siguiente color">
+              Ciclo
+            </button>
+            {COLOR_NAMES.map((label, color) => (
+              <button
+                key={label}
+                type="button"
+                className={`cube-editor-pen swatch${pen === color ? " on" : ""}`}
+                style={{ background: FACE_HEX[color] }}
+                onClick={() => setPen(color)}
+                title={label}
+                aria-label={`Pintar ${label}`}
+              />
+            ))}
+          </div>
+          <CubeEditor cube={cube} pen={pen} disabled={!canSend} onCorrect={correct} />
+          <small>Las celdas marcadas son dudosas o desconocidas. Haz clic en una celda para corregirla: se envía al móvil y actualiza el estado autoritativo.</small>
+        </details>
+      )}
+
+      <div className="camera-sensor-footer">
+        <button className="btn ghost sm" onClick={onOpenConnect}>
+          Gestionar
+        </button>
+        {!active && <small>Sin señal de vídeo: activa la cámara en el móvil conectado a la sala.</small>}
+      </div>
     </section>
   );
 }

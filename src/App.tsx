@@ -703,6 +703,8 @@ export default function App() {
     status: room.cameraStatus,
     frame: room.cameraFrame,
     name: room.counts.cameraName,
+    command: room.cameraCommand,
+    sendCommand: room.publishCameraCommand,
   };
 
   const detailSolve = detailId ? store.db.solves.find((s) => s.id === detailId) || null : null;

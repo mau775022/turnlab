@@ -16,15 +16,23 @@ interface LiveAnalysisProps {
   onOpenFinal?: () => void;
   cameraConnected?: boolean;
   cameraState?: CameraPeerState;
+  cameraScanning?: boolean;
   cameraLastMove?: string;
 }
 
-function cameraBannerLabel(state?: CameraPeerState): string {
+function cameraBannerLabel(state?: CameraPeerState, scanning = false): string {
+  if (scanning) return "Cámara móvil escaneando las 6 caras…";
   switch (state) {
     case "tracking":
       return "Cámara móvil analizando en vivo";
+    case "no_cube":
+      return "Cámara móvil: sin cubo en el encuadre";
+    case "low_confidence":
+      return "Cámara móvil: baja confianza, estabilizando lectura…";
+    case "paused_resync":
+      return "Cámara móvil en pausa · pulsa Resync";
     case "calibrating":
-      return "Cámara móvil calibrando colores…";
+      return "Cámara móvil alineando el cubo…";
     case "lost":
       return "Cámara móvil: seguimiento perdido";
     case "idle":
@@ -34,6 +42,12 @@ function cameraBannerLabel(state?: CameraPeerState): string {
     default:
       return "Cámara móvil conectada";
   }
+}
+
+function cameraBannerTone(state: CameraPeerState | undefined, scanning: boolean): string {
+  if (state === "tracking" && !scanning) return "on";
+  if (state === "lost" || state === "unsupported" || state === "paused_resync" || state === "low_confidence") return "warn";
+  return "";
 }
 
 type PadMode = "none" | "prime" | "double";
@@ -48,6 +62,7 @@ export function LiveAnalysis({
   onOpenFinal,
   cameraConnected = false,
   cameraState,
+  cameraScanning = false,
   cameraLastMove,
 }: LiveAnalysisProps) {
   const [padMode, setPadMode] = useState<PadMode>("none");
@@ -96,12 +111,12 @@ export function LiveAnalysis({
       </header>
 
       {cameraConnected && (
-        <div className={`live-camera-banner ${cameraState === "tracking" ? "on" : cameraState === "lost" || cameraState === "unsupported" ? "warn" : ""}`}>
+        <div className={`live-camera-banner ${cameraBannerTone(cameraState, cameraScanning)}`}>
           <span className="live-camera-icon">
             <Camera size={14} />
           </span>
           <div>
-            <b>{cameraBannerLabel(cameraState)}</b>
+            <b>{cameraBannerLabel(cameraState, cameraScanning)}</b>
             <small>{cameraLastMove ? `Último giro detectado: ${cameraLastMove}` : "Los giros aparecerán aquí en cuanto la cámara los detecte."}</small>
           </div>
         </div>

@@ -387,6 +387,56 @@ describe("LiveCubeSession · six-face scan", () => {
     void size;
   });
 
+  it("scans faces whose colours sit far from the standard palette (other cube brand / white balance)", () => {
+    // Same synthetic palette used by the browser smoke video: red, green, orange and blue are
+    // all clearly recognisable yet 25+ ΔE away from the WCA preset, so their confidence is low.
+    const offPalette: RGB[] = [
+      [242, 242, 236],
+      [228, 44, 44],
+      [40, 190, 80],
+      [242, 212, 44],
+      [242, 132, 26],
+      [44, 86, 228],
+    ];
+    const state = applyAlgToSolved(N, []);
+    const aspect = 16 / 9;
+    const quad = scanSquareQuad(aspect) as Quad;
+    const renderFace = (face: FaceLetter): ImageData => {
+      const image = makeImage(480, 270);
+      const fi = FACE_INDEX[face];
+      for (let r = 0; r < N; r++) {
+        for (let c = 0; c < N; c++) {
+          const rgb = offPalette[state.colorAt(fi, r, c)];
+          const [cx, cy] = quadPoint(quad, (c + 0.5) / N, (r + 0.5) / N);
+          paintSquare(image, cx, cy, 9, rgb);
+        }
+      }
+      return image;
+    };
+    const s = session("");
+    s.startScan();
+    let now = 0;
+    for (const face of ["U", "F", "R", "D", "L", "B"] as FaceLetter[]) {
+      let added = false;
+      for (let i = 0; i < 8 && !added; i++) {
+        const res = s.process({ image: renderFace(face), faces: [], now, scanQuad: quad });
+        now += 90;
+        if (res.scanAdded?.accepted && res.scanAdded.reason !== "kept") added = true;
+      }
+      expect(added, `face ${face}`).toBe(true);
+    }
+    expect(s.scan.complete()).toBe(true);
+    expect(s.stateName).toBe("scan_ready");
+    const payload = s.payload();
+    expect(payload.valid).toBe(true);
+    expect(payload.errors).toEqual([]);
+    // The off-palette stickers are honestly flagged as doubtful and can be corrected.
+    expect(payload.d.length).toBeGreaterThan(0);
+    const applied = s.applyScan();
+    expect(applied.ok).toBe(true);
+    expect(s.tracker.state.toString()).toBe(state.toString());
+  });
+
   it("refuses to apply an invalid scan and reports a clear diagnostic", () => {
     const s = session("R U");
     s.startScan();

@@ -80,9 +80,11 @@ function fullOrientations(n: number): { alg: string[]; perm: Int32Array }[] {
   const cached = orientCache.get(n);
   if (cached) return cached;
   const len = 6 * n * n;
-  const gens = ROTATIONS.map((r) => ({ name: r, perm: rotationPermutation(n, r) })).filter(
-    (g): g is { name: string; perm: Int32Array } => Boolean(g.perm),
-  );
+  const gens: { name: string; perm: Int32Array }[] = [];
+  for (const r of ROTATIONS) {
+    const perm = rotationPermutation(n, r);
+    if (perm) gens.push({ name: r, perm });
+  }
   const identity = new Int32Array(len);
   for (let i = 0; i < len; i++) identity[i] = i;
   const out: { alg: string[]; perm: Int32Array }[] = [{ alg: [], perm: identity }];

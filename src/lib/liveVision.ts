@@ -142,7 +142,8 @@ export class LiveCubeSession {
   private lastMessage = "";
   private lastStateChanged = false;
   private lastStep: TrackerStep | null = null;
-  /** Optional callback to auto-calibrate from locked readouts while idle. */
+  private lastRaw: FrameReadout | null = null;
+  /** Optional callback fired for locked readouts (also while still aligning). */
   onReadout?: (readout: FrameReadout, now: number) => void;
 
   constructor(opts: LiveCubeOptions) {
@@ -151,7 +152,20 @@ export class LiveCubeSession {
     this.profile = opts.profile;
     this.tracker = new CubeTracker(opts.n, this.faces, opts.scramble, opts.tracker);
     this.presence = new PresenceGate(opts.presence);
-    this.scanGate = new PresenceGate({ ...opts.presence, lockDiversity: 1 });
+    // Scan mode photographs one face at a time: a monochrome face is expected and the
+    // colour may sit far from the standard palette (different cube brand, white balance…).
+    // The gate only checks that the square holds nine readable stickers; the scan editor
+    // and validation catch any misread afterwards.
+    this.scanGate = new PresenceGate({
+      ...opts.presence,
+      lockKnown: 0.66,
+      lockConfidence: 0.2,
+      lockDiversity: 1,
+      lowKnown: 0.45,
+      lowConfidence: 0.1,
+      lockFrames: 2,
+      lowFrames: 1,
+    });
     this.scan = new CubeScanSession(opts.n);
     this.conf = new Array(6 * opts.n * opts.n).fill(0.8);
   }
@@ -187,6 +201,19 @@ export class LiveCubeSession {
 
   get aligning(): boolean {
     return !this.scanActive && this.needsAlign;
+  }
+
+  /** Latest diagnostic / status message produced by the session. */
+  get message(): string {
+    return this.lastMessage;
+  }
+
+  /**
+   * Latest frame readout even when the presence gate is not LOCKED. Used only as a
+   * fallback for one-tap auto-calibration (centres are read regardless of classification).
+   */
+  get rawReadout(): FrameReadout | null {
+    return this.lastRaw;
   }
 
   get stateName(): LiveSurfaceState {
@@ -403,6 +430,7 @@ export class LiveCubeSession {
       // Scan mode without a quad: nothing to read, presence stays as is.
       return this.result({ readout: null, paint: null, cells: null, step: null, moves: [], scanAdded: null, stateChanged: false });
     }
+    this.lastRaw = readout;
 
     const gate = (scan ? this.scanGate : this.presence).update(presenceSample(readout));
     this.lastPresence = gate.state;
@@ -454,6 +482,14 @@ export class LiveCubeSession {
         scanAdded: added,
         stateChanged: Boolean(added && added.accepted && added.reason !== "kept"),
       });
+    }
+
+    if (this.tracker.phase === "PAUSED_RESYNC") {
+      // Paused (manual or lost): keep the last valid state untouched and do not paint or
+      // re-align. Only an explicit resume/resync leaves this state.
+      const paused = this.tracker.process({}, now);
+      this.lastStep = paused;
+      return this.result({ readout, paint: null, cells: null, step: paused, moves: [], scanAdded: null, stateChanged: false });
     }
 
     const cells = readoutCells(readout);
@@ -509,7 +545,8 @@ export class LiveCubeSession {
     if (step.confidence !== undefined && step.moves.length === 0 && step.candidate === undefined) {
       this.lastReadConf = Math.max(0, Math.min(1, step.mismatch === 0 ? Math.max(readout.confidence, 0.8) : 1 - Math.min(1, step.mismatch / Math.max(1, step.known))));
     }
-    if (this.tracker.phase === "PAUSED_RESYNC" && this.lastMessage !== "Seguimiento perdido: reorienta el cubo o pulsa Resync.") {
+    if (step.phase === "PAUSED_RESYNC") {
+      // The tracker just lost the cube: keep the state, pause and explain how to recover.
       this.lastMessage = "Seguimiento perdido: reorienta el cubo o pulsa Resync.";
     }
     return this.result({ readout, paint, cells, step, moves, scanAdded: null, stateChanged });

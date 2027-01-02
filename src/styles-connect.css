@@ -739,3 +739,39 @@
   .invite-box { flex-direction: column; align-items: flex-start; }
   .invite-box img { width: 148px; height: 148px; align-self: center; }
 }
+
+/* Mobile camera: mirror preview, scan square, lock/confidence overlay and fine tuning. */
+.camera-preview.mirrored video { transform: scaleX(-1); }
+.camera-scan-square { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.camera-scan-square polygon.camera-outline { fill: none; stroke: rgba(198, 242, 78, 0.95); stroke-width: 2.2px; stroke-linejoin: round; vector-effect: non-scaling-stroke; filter: drop-shadow(0 0 4px rgba(198, 242, 78, 0.4)); }
+.camera-scan-square.ready polygon.camera-outline { stroke: rgba(52, 211, 153, 0.95); }
+.camera-scan-square.invalid polygon.camera-outline { stroke: rgba(251, 113, 133, 0.95); }
+.camera-scan-square polygon.camera-sticker { stroke: rgba(4, 7, 12, 0.62); stroke-width: 1px; vector-effect: non-scaling-stroke; fill-opacity: 0.78; }
+.camera-scan-square polygon.camera-sticker.unknown { fill: rgba(255, 255, 255, 0.08); stroke-dasharray: 2 2; stroke: rgba(255, 255, 255, 0.45); }
+.camera-scan-square line { stroke: rgba(255, 255, 255, 0.38); stroke-width: 1px; vector-effect: non-scaling-stroke; }
+.camera-lock-chip { position: absolute; left: 10px; bottom: 10px; display: inline-flex; align-items: center; gap: 5px; padding: 5px 9px; border-radius: 999px; background: rgba(6, 9, 14, 0.72); border: 1px solid rgba(255, 255, 255, 0.12); color: var(--text-2); font-size: 10.5px; font-weight: 800; letter-spacing: 0.02em; backdrop-filter: blur(8px); }
+.camera-lock-chip.on { color: #34d399; border-color: rgba(52, 211, 153, 0.45); }
+.camera-lock-chip.warn { color: #fbbf24; border-color: rgba(251, 191, 36, 0.45); }
+.camera-lock-chip.off { color: var(--text-3); }
+.camera-device-pick { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); }
+.camera-device-pick select { flex: 1 1 auto; min-width: 0; padding: 6px 8px; border-radius: 9px; border: 1px solid var(--line); background: var(--bg-2); color: var(--text-1); font-size: 12px; }
+.camera-live-panel { display: grid; gap: 7px; padding: 10px 12px; border-radius: 10px; background: var(--bg-2); border: 1px solid var(--line); }
+.camera-live-row { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.camera-lock-pill { padding: 3px 8px; border-radius: 999px; border: 1px solid var(--line); font-size: 10.5px; font-weight: 800; color: var(--text-2); }
+.camera-lock-pill.on { color: #34d399; border-color: rgba(52, 211, 153, 0.45); }
+.camera-lock-pill.warn { color: #fbbf24; border-color: rgba(251, 191, 36, 0.45); }
+.camera-lock-pill.off { color: var(--text-3); }
+.camera-live-meter { flex: 1 1 100px; height: 5px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.camera-live-meter i { display: block; height: 100%; border-radius: 999px; background: var(--accent); transition: width 0.18s ease; }
+.camera-live-row b { font-size: 12px; color: var(--text-1); min-width: 36px; text-align: right; }
+.camera-live-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.camera-live-tags span { padding: 2px 7px; border-radius: 999px; background: rgba(255, 255, 255, 0.04); border: 1px solid var(--line); font-size: 10.5px; color: var(--text-2); }
+.camera-live-tags span.warn { color: #fbbf24; border-color: rgba(251, 191, 36, 0.4); }
+.camera-fine { padding: 10px 12px; border-radius: 10px; background: var(--bg-2); border: 1px solid var(--line); }
+.camera-fine > summary { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text-1); }
+.camera-fine p { margin: 8px 0; font-size: 11px; line-height: 1.45; color: var(--text-3); }
+.camera-fine-grid { display: grid; gap: 6px; margin: 8px 0; }
+.camera-fine-row { display: grid; grid-template-columns: 18px 62px 1fr 1fr; align-items: center; gap: 7px; }
+.camera-fine-swatch { width: 16px; height: 16px; border-radius: 5px; border: 1px solid rgba(0, 0, 0, 0.4); }
+.camera-fine-name { font-size: 11px; color: var(--text-2); }
+.camera-fine-row input[type="range"] { min-width: 0; accent-color: var(--accent); }

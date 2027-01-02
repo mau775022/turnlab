@@ -507,7 +507,12 @@ export function buildCubePayload(
     valid: validation.ok,
     summary: opts.summary ?? validation.summary,
     errors: validation.errors.slice(0, 4).map((e) => e.slice(0, 140)),
-    scan: opts.scan,
+    scan: opts.scan
+      ? {
+          ...(opts.scan.target ? { target: opts.scan.target } : {}),
+          ...(opts.scan.done !== undefined ? { done: opts.scan.done } : {}),
+        }
+      : undefined,
   };
 }
 

@@ -8,6 +8,7 @@ import {
   Move,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   ScanLine,
   SlidersHorizontal,
@@ -20,7 +21,9 @@ import { analyzeMoves } from "../lib/analysis";
 import { formatMs } from "../lib/format";
 import { tokenizeAlg } from "../lib/notation";
 import {
+  COLOR_NAMES,
   DOUBTFUL_CONFIDENCE,
+  analyzeFaces,
   autoCalibrateProfile,
   loadColorProfile,
   paletteSwatch,
@@ -130,6 +133,7 @@ interface LiveInfo {
   scanDone: FaceLetter[];
   scanComplete: boolean;
   scanValid: boolean;
+  aligning: boolean;
 }
 
 const EMPTY_LIVE_INFO: LiveInfo = {
@@ -143,6 +147,7 @@ const EMPTY_LIVE_INFO: LiveInfo = {
   scanDone: [],
   scanComplete: false,
   scanValid: false,
+  aligning: true,
 };
 
 /** Imperative controls exposed by the running tracking loop to the room commands. */
@@ -691,6 +696,53 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     [room.publishCameraStatus, room.deviceName],
   );
 
+  /** Enumerates the phone cameras (labels are only available after permission). */
+  const refreshCameras = useCallback(async () => {
+    try {
+      if (!navigator.mediaDevices?.enumerateDevices) return;
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const list = devices
+        .filter((d) => d.kind === "videoinput")
+        .map((d, i) => ({ id: d.deviceId, label: d.label || `Cámara ${i + 1}` }));
+      if (!list.length) return;
+      camerasRef.current = list;
+      setCameras(list);
+      let idx = selectedCamRef.current ? list.findIndex((c) => c.id === selectedCamRef.current) : -1;
+      if (idx < 0) idx = Math.min(cameraIndexRef.current, list.length - 1);
+      idx = Math.max(0, idx);
+      cameraIndexRef.current = idx;
+      setCameraIndex(idx);
+      if (!selectedCamRef.current && list[idx]?.id) selectedCamRef.current = list[idx].id;
+    } catch {
+      /* enumeration can be blocked; the facingMode fallback still works */
+    }
+  }, []);
+
+  /** Applies a colour profile to the pipeline, state and localStorage. */
+  const applyProfile = useCallback((next: ColorProfile, persist = true) => {
+    const clean = { ...next, updatedAt: persist ? Date.now() : next.updatedAt };
+    profileRef.current = clean;
+    setProfile(clean);
+    liveRef.current?.setProfile(clean);
+    if (persist) saveColorProfile(clean);
+  }, []);
+
+  const toggleMirror = useCallback(
+    (on?: boolean) => {
+      const next = on ?? !mirrorRef.current;
+      mirrorRef.current = next;
+      setMirrorState(next);
+      try {
+        localStorage.setItem(MIRROR_KEY, next ? "1" : "0");
+      } catch {
+        /* storage may be blocked */
+      }
+      if (loopApiRef.current) loopApiRef.current.republish();
+      else if (room.role === "camera" && room.status === "open") applyStatus(phaseRef.current, statusTextRef.current, {});
+    },
+    [applyStatus, room.role, room.status],
+  );
+
   /*
    * Guide framing: the user drags / resizes the overlay so it sits on the cube. When the
    * camera is active on a solve that is still calibrating, the tracker restarts shortly
@@ -706,7 +758,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     guideTimerRef.current = window.setTimeout(() => {
       if (!activeRef.current || !syncRef.current) return;
       const current = phaseRef.current;
-      if (current !== "calibrating" && current !== "idle") return;
+      if (current !== "calibrating" && current !== "idle" && current !== "no_cube" && current !== "low_confidence") return;
       guideRestartRef.current = true;
       // Let the idle pre-alignment try again with the guide the user just chose.
       alignedKeyRef.current = null;
@@ -827,8 +879,13 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     setStarting(true);
     try {
       stop();
+      const savedCam = selectedCamRef.current || loadSavedCamera();
+      if (savedCam) selectedCamRef.current = savedCam;
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
+          // The chosen camera (persisted across sessions) falls back to the rear camera
+          // if that device disappeared; ideal never throws for a stale id.
+          ...(savedCam ? { deviceId: { ideal: savedCam } } : {}),
           facingMode: { ideal: "environment" },
           // 480p keeps the video pipeline light on phones; stickers are still ~40 px wide
           // at the sampled 320 px copy, more than enough for reliable colour reads.
@@ -843,6 +900,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       if (!video) return;
       video.srcObject = stream;
       await video.play();
+      await refreshCameras();
       if (video.videoWidth && video.videoHeight) {
         const a = video.videoWidth / video.videoHeight;
         aspectRef.current = a;
@@ -859,7 +917,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       }
       const track = stream.getVideoTracks()[0];
       track?.addEventListener("ended", () => {
-        if (activeRef.current) {
+        if (activeRef.current && streamRef.current === stream) {
           stop("La cámara se detuvo inesperadamente.");
           setError("La cámara del móvil se detuvo. Pulsa «Activar cámara» para reanudar.");
         }
@@ -870,17 +928,21 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       alignedKeyRef.current = null;
       movesCountRef.current = 0;
       lastMoveRef.current = undefined;
+      lastCubeRef.current = undefined;
+      lastLockRef.current = { lock: "NO_CUBE", confidence: 0 };
+      lastDoubtfulRef.current = 0;
       setMoves([]);
       clearScan();
+      setLiveInfo(EMPTY_LIVE_INFO);
       resetCamStats();
       setActive(true);
       const sync = syncRef.current;
       applyStatus(
-        sync ? "calibrating" : "idle",
+        sync ? "no_cube" : "idle",
         sync
-          ? "Solve en curso en el ordenador. Mantén el cubo quieto dentro del cuadrado de detección para calibrar."
+          ? "Solve en curso: mantén el cubo con las caras U, F y R dentro del cuadrado. La orientación se ajusta sola."
           : "Cámara activa. Esperando a que pulses Start en el ordenador.",
-        { calibrated: false, moves: 0, lastMove: null },
+        { calibrated: false, moves: 0, lastMove: null, confidence: 0, lock: "NO_CUBE", doubtful: 0 },
       );
     } catch (e) {
       const msg = cameraErrorMessage(e);
@@ -893,52 +955,191 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     }
   };
 
-  const restartTracking = () => {
-    const sync = syncRef.current;
-    if (!sync || !activeRef.current) return;
-    const faces = facesForGuide(guideRef.current, aspectRef.current);
-    trackerRef.current = new VisionTracker(TRACK_N, faces.map((f) => f.face), sync.scramble);
-    paletteRef.current = null;
-    expectedRef.current = applyAlgToSolved(TRACK_N, tokenizeAlg(sync.scramble));
-    calibratedRef.current = false;
-    solvedRef.current = false;
-    calibFramesRef.current = 0;
-    autoTriesRef.current = 0;
-    lastAutoFrameRef.current = -Infinity;
-    movesCountRef.current = 0;
-    lastMoveRef.current = undefined;
-    runTokenRef.current++;
-    alignerRef.current?.dispose();
-    clearScan();
-    setMoves([]);
-    resetCamStats();
-    applyStatus("calibrating", "Seguimiento reiniciado. Mantén el cubo en la posición del scramble dentro del cuadrado de detección…", {
-      calibrated: false,
-      moves: 0,
-      lastMove: null,
-    });
+  /**
+   * Swaps the video track in place (used by the camera selector while the camera is active):
+   * the tracking session, detected moves and authoritative state survive the change.
+   */
+  const switchCameraStream = async (deviceId?: string): Promise<boolean> => {
+    if (!navigator.mediaDevices?.getUserMedia) return false;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          ...(deviceId ? { deviceId: { ideal: deviceId } } : {}),
+          facingMode: { ideal: "environment" },
+          width: { ideal: CAPTURE_WIDTH },
+          height: { ideal: CAPTURE_HEIGHT },
+          frameRate: { ideal: 30, max: 60 },
+        },
+        audio: false,
+      });
+      const video = videoRef.current;
+      if (!video) {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+      const old = streamRef.current;
+      streamRef.current = stream;
+      video.srcObject = stream;
+      await video.play();
+      old?.getTracks().forEach((t) => t.stop());
+      const track = stream.getVideoTracks()[0];
+      track?.addEventListener("ended", () => {
+        if (activeRef.current && streamRef.current === stream) {
+          stop("La cámara se detuvo inesperadamente.");
+          setError("La cámara del móvil se detuvo. Pulsa «Activar cámara» para reanudar.");
+        }
+      });
+      if (video.videoWidth && video.videoHeight) {
+        const a = video.videoWidth / video.videoHeight;
+        aspectRef.current = a;
+        setAspect(a);
+      }
+      await refreshCameras();
+      return true;
+    } catch {
+      return false;
+    }
   };
 
-  const recalibrate = () => {
-    const tracker = trackerRef.current;
-    if (!tracker || !activeRef.current) return;
-    paletteRef.current = null;
-    expectedRef.current = tracker.state.clone();
-    calibratedRef.current = false;
-    solvedRef.current = false;
-    calibFramesRef.current = 0;
-    autoTriesRef.current = 0;
-    lastAutoFrameRef.current = -Infinity;
-    runTokenRef.current++;
-    alignerRef.current?.dispose();
-    clearScan();
-    applyStatus("calibrating", "Recalibrando colores con el estado actual del cubo. Mantenlo quieto en el cuadrado de detección…", { calibrated: false });
+  /** Switches the phone camera; mid-solve the stream is swapped without resetting tracking. */
+  const selectCamera = async (index: number) => {
+    const list = camerasRef.current;
+    if (index < 0 || (list.length > 0 && index >= list.length)) return;
+    const cam = list[index];
+    if (cam?.id) {
+      selectedCamRef.current = cam.id;
+      try {
+        localStorage.setItem(CAMERA_KEY, cam.id);
+      } catch {
+        /* ignore */
+      }
+    }
+    const previous = cameraIndexRef.current;
+    cameraIndexRef.current = index;
+    setCameraIndex(index);
+    if (activeRef.current) {
+      const ok = await switchCameraStream(cam?.id);
+      if (!ok) {
+        cameraIndexRef.current = previous;
+        setCameraIndex(previous);
+        if (list[previous]?.id) selectedCamRef.current = list[previous].id;
+        setError("No se pudo cambiar de cámara; se mantiene la cámara actual.");
+        return;
+      }
+      setError("");
+      const text = `Cámara cambiada: ${cam?.label || `Cámara ${index + 1}`}. El seguimiento continúa con el mismo estado.`;
+      applyStatus(phaseRef.current, text, { message: text });
+    } else if (room.role === "camera" && room.status === "open") {
+      applyStatus(phaseRef.current, statusTextRef.current, {});
+    }
   };
+
+  const restartTracking = () => loopApiRef.current?.restart();
+  /**
+   * One-tap auto-calibration that also works while the solve is idle (no tracking loop yet):
+   * samples the current video frame and reads the centres of the guide faces.
+   */
+  const autoCalibrateNow = () => {
+    if (loopApiRef.current) {
+      loopApiRef.current.autoProfile();
+      return;
+    }
+    const video = videoRef.current;
+    const canvas = alignCanvasRef.current;
+    if (!video || !canvas || !video.videoWidth || !video.videoHeight) {
+      const text = "Auto-calibración: activa la cámara y muestra el cubo con las caras U, F y R visibles.";
+      applyStatus(phaseRef.current, text, { message: text });
+      return;
+    }
+    const image = captureSmall(video, canvas, SAMPLE_WIDTH);
+    const readout = image ? analyzeFaces(image, facesForGuide(guideRef.current, image.width / image.height), TRACK_N, profileRef.current) : null;
+    const result = readout ? autoCalibrateProfile([readout], profileRef.current) : null;
+    if (!result || result.seen.length < 2) {
+      const text = "Auto-calibración: mantén el cubo con las caras U, F y R dentro del cuadrado y vuelve a pulsar.";
+      applyStatus(phaseRef.current, text, { message: text });
+      return;
+    }
+    applyProfile(result.profile);
+    const text = `Perfil auto-calibrado con ${result.seen.length} color(es) de los centros.`;
+    applyStatus(phaseRef.current, text, { message: text });
+  };
+  const resetProfileNow = () => {
+    if (loopApiRef.current) {
+      loopApiRef.current.resetProfile();
+      return;
+    }
+    applyProfile(standardProfile());
+    const text = "Perfil de color restablecido al estándar WCA.";
+    applyStatus(phaseRef.current, text, { message: text });
+  };
+  const togglePause = () => {
+    const api = loopApiRef.current;
+    if (!api) return;
+    if (phaseRef.current === "paused_resync") api.resume();
+    else api.pause();
+  };
+  const resyncNow = () => loopApiRef.current?.resync();
+  const startScanNow = () => loopApiRef.current?.scan("start");
+  const applyScanNow = () => loopApiRef.current?.scan("apply");
+  const cancelScanNow = () => loopApiRef.current?.scan("cancel");
+
+  /* Commands sent by `/solve`: pause, resync, mirror, camera switch, scan, cell fix, profile. */
+  useEffect(() => {
+    const ev = room.cameraCommand;
+    if (!ev) return;
+    const command = ev.command;
+    switch (command.cmd) {
+      case "mirror":
+        toggleMirror(command.on);
+        return;
+      case "camera":
+        void selectCamera(command.index);
+        return;
+      case "profile":
+        if (command.action === "auto") autoCalibrateNow();
+        else resetProfileNow();
+        return;
+      default:
+        break;
+    }
+    const api = loopApiRef.current;
+    if (!api) return;
+    switch (command.cmd) {
+      case "pause":
+        api.pause();
+        break;
+      case "resume":
+        api.resume();
+        break;
+      case "resync":
+        api.resync();
+        break;
+      case "restart":
+        api.restart();
+        break;
+      case "scan":
+        api.scan(command.action);
+        break;
+      case "scan-target":
+        api.scanTarget(command.face as FaceLetter | null);
+        break;
+      case "correct":
+        api.correct(command.face as FaceLetter, command.index, command.color);
+        break;
+      default:
+        break;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [room.cameraCommand?.nonce]);
 
   /* Tracking loop bound to the active solve sent by the computer. */
   useEffect(() => {
     const sync = room.cameraStart;
-    if (!active || !sync || !videoRef.current || !canvasRef.current) return;
+    if (!active || !sync || !videoRef.current || !canvasRef.current) {
+      liveRef.current = null;
+      loopApiRef.current = null;
+      return;
+    }
     const video = videoRef.current;
     const canvas = canvasRef.current;
     const alignCanvas = alignCanvasRef.current;
@@ -947,88 +1148,257 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       setError("No se pudo iniciar el análisis de imagen.");
       return;
     }
-    const runToken = ++runTokenRef.current;
-    const guideChanged = guideRestartRef.current;
-    guideRestartRef.current = false;
     const frameAspect = () => (video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : aspectRef.current);
     let guideUsed = clampLiveGuide(guideRef.current, frameAspect());
     let faces = facesForGuide(guideUsed, frameAspect());
-    const faceNames = faces.map((f) => f.face);
-    const tracker = new VisionTracker(TRACK_N, faceNames, sync.scramble);
-    trackerRef.current = tracker;
-    paletteRef.current = null;
-    expectedRef.current = applyAlgToSolved(TRACK_N, tokenizeAlg(sync.scramble));
-    calibratedRef.current = false;
-    solvedRef.current = false;
-    calibFramesRef.current = 0;
-    autoTriesRef.current = 0;
-    lastAutoFrameRef.current = -Infinity;
+    const faceNames = faces.map((f) => f.face) as FaceLetter[];
+    const session = new LiveCubeSession({
+      n: TRACK_N,
+      faces: faceNames,
+      scramble: sync.scramble,
+      profile: profileRef.current,
+    });
+    liveRef.current = session;
+    guideRestartRef.current = false;
+    const recentReadouts: FrameReadout[] = [];
+    session.onReadout = (readout) => {
+      lastReadoutRef.current = readout;
+      lastCellsRef.current = readoutCells(readout);
+      recentReadouts.push(readout);
+      if (recentReadouts.length > 8) recentReadouts.shift();
+    };
+
     lastSampleRef.current = 0;
     movesCountRef.current = 0;
     lastMoveRef.current = undefined;
+    lastCubeRef.current = undefined;
+    lastLockRef.current = { lock: "NO_CUBE", confidence: 0 };
+    lastDoubtfulRef.current = 0;
+    calibratedRef.current = false;
+    solvedRef.current = false;
     syncRef.current = sync;
     scanKeyRef.current = "";
     scanRef.current = null;
     setScan(null);
+    setLiveInfo(EMPTY_LIVE_INFO);
     setMoves([]);
     resetCamStats();
     applyStatus(
-      "calibrating",
-      guideChanged
-        ? "Cuadrado ajustado. Mantén el cubo quieto dentro del nuevo cuadrado (caras U, F y R) para calibrar los colores."
-        : "Solve iniciado en el ordenador. Coloca el cubo quieto dentro del cuadrado de detección (caras U, F y R visibles)…",
-      { calibrated: false, moves: 0, lastMove: null },
+      "no_cube",
+      "Solve iniciado: mantén el cubo con las caras U, F y R dentro del cuadrado. La orientación se ajusta sola.",
+      { calibrated: false, moves: 0, lastMove: null, confidence: 0, lock: "NO_CUBE", doubtful: 0, cube: session.payload() },
     );
 
     let disposed = false;
     let rafId = 0;
-    let vfcId = 0;
     /** Smoothed bounding box of the cube as it moves around the frame. */
     let smoothedBox: CubeBox | null = null;
     let boxLostFrames = 0;
-    /** Box/guide pair captured when calibration locks; the guide follows the box relative to it. */
+    /** Box/guide pair captured when the cube locks; the guide follows the box relative to it. */
     let anchor: { box: CubeBox; guide: LiveGuide } | null = null;
     /** Solve-relative move list used for the live summary (turns, pauses, rotations, TPS). */
     const solveStartMs = performance.now();
     const localMoves: MoveToken[] = [];
+    let lastStatusKey = "";
+    let lastPublishAt = -Infinity;
+    let lastInfoKey = "";
+    let lastAlignTry = -Infinity;
+    let lastRes: LiveFrameResult | null = null;
 
-    const lockCalibration = (message: string, moves = movesCountRef.current) => {
-      calibratedRef.current = true;
-      applyStatus("tracking", message, { calibrated: true, moves, lastMove: lastMoveRef.current ?? null });
+    const updateInfo = (res: LiveFrameResult) => {
+      const aligning = session.aligning;
+      const key = `${res.state}|${res.presence}|${aligning ? 1 : 0}|${Math.round(res.confidence * 100)}|${res.scanTarget ?? ""}|${res.scanDone.join("")}|${res.scanAdded?.accepted ? 1 : 0}|${res.message}`;
+      if (key === lastInfoKey) return;
+      lastInfoKey = key;
+      setLiveInfo({
+        state: res.state,
+        presence: res.presence,
+        confidence: res.confidence,
+        readConfidence: res.readConfidence,
+        doubtful: res.payload.d.length,
+        message: res.message,
+        scanTarget: res.scanTarget,
+        scanDone: res.scanDone,
+        scanComplete: res.payload.complete,
+        scanValid: res.payload.valid,
+        aligning,
+      });
     };
 
+    const publish = (res: LiveFrameResult, now: number, force = false) => {
+      const peerState = surfaceToPeerState(res.state);
+      const movesKey = res.moves.length ? res.moves.map((m) => m.move).join(" ") : "";
+      const key = [
+        peerState,
+        res.message,
+        res.payload.source,
+        res.payload.s,
+        res.payload.d.join(","),
+        res.payload.complete ? 1 : 0,
+        res.payload.valid ? 1 : 0,
+        res.scanDone.join(""),
+        res.scanTarget ?? "",
+        profileRef.current.kind,
+        mirrorRef.current ? 1 : 0,
+        camerasRef.current.length,
+        cameraIndexRef.current,
+        movesKey,
+        res.solved ? 1 : 0,
+        res.presence,
+      ].join("|");
+      if (!force && key === lastStatusKey && now - lastPublishAt < 900) return;
+      lastStatusKey = key;
+      lastPublishAt = now;
+      let text = res.message || defaultSurfaceMessage(res.state);
+      if (res.moves.length) {
+        text = res.solved ? `¡Cubo resuelto! Último giro: ${movesKey}` : `Giro detectado: ${movesKey}`;
+      }
+      applyStatus(peerState, text, {
+        calibrated: peerState === "tracking",
+        moves: movesCountRef.current,
+        lastMove: lastMoveRef.current ?? null,
+        solved: res.solved,
+        confidence: res.confidence,
+        lock: res.presence,
+        doubtful: res.payload.d.length,
+        cube: res.payload,
+        message: text,
+      });
+    };
+
+    const publishSessionState = (text: string, calibrated: boolean) => {
+      lastStatusKey = "";
+      const payload = session.payload();
+      const peer = surfaceToPeerState(session.stateName);
+      applyStatus(peer, text, {
+        calibrated,
+        cube: payload,
+        confidence: lastLockRef.current.confidence,
+        lock: lastLockRef.current.lock,
+        doubtful: payload.d.length,
+        message: text,
+      });
+    };
+
+    const api: LoopApi = {
+      restart() {
+        session.resetTracking(sync.scramble);
+        lastCellsRef.current = null;
+        lastReadoutRef.current = null;
+        recentReadouts.length = 0;
+        localMoves.length = 0;
+        movesCountRef.current = 0;
+        lastMoveRef.current = undefined;
+        solvedRef.current = false;
+        calibratedRef.current = false;
+        clearScan();
+        setMoves([]);
+        resetCamStats();
+        lastLockRef.current = { lock: "NO_CUBE", confidence: 0 };
+        lastDoubtfulRef.current = 0;
+        const text = "Seguimiento reiniciado desde el scramble. Mantén el cubo con las caras U, F y R dentro del cuadrado.";
+        lastStatusKey = "";
+        applyStatus("no_cube", text, {
+          calibrated: false,
+          moves: 0,
+          lastMove: null,
+          solved: false,
+          confidence: 0,
+          lock: "NO_CUBE",
+          doubtful: 0,
+          cube: session.payload(),
+          message: text,
+        });
+      },
+      pause() {
+        session.pause("user");
+        publishSessionState("Pausa manual: se conserva el último estado válido del cubo.", calibratedRef.current);
+      },
+      resume() {
+        // Blind resume: keeps the authoritative state and starts accepting turns again.
+        // Resync is the verified option that compares the cube against the stored state.
+        const ok = session.resume(performance.now(), null, "user");
+        publishSessionState(
+          ok ? "Seguimiento reanudado con el último estado válido." : session.message || "No se pudo reanudar el seguimiento.",
+          ok,
+        );
+      },
+      resync() {
+        const ok = session.resume(performance.now(), lastCellsRef.current, "resync");
+        publishSessionState(
+          session.message || (ok ? "Resync correcto." : "Resync fallido: el cubo no coincide con el estado guardado."),
+          ok,
+        );
+      },
+      correct(face, index, color) {
+        if (!session.correctCell(face, index, color, performance.now())) return;
+        publishSessionState(session.message || "Pegatina corregida a mano.", session.stateName === "tracking");
+      },
+      scan(action) {
+        if (action === "start") {
+          session.startScan();
+          clearScan();
+          lastCellsRef.current = null;
+          publishSessionState(
+            "Escaneo de 6 caras: muestra cada cara completa dentro del cuadrado; el centro identifica la cara automáticamente.",
+            false,
+          );
+          return;
+        }
+        if (action === "cancel") {
+          session.cancelScan();
+          clearScan();
+          publishSessionState("Escaneo cancelado. El seguimiento en vivo sigue disponible.", false);
+          return;
+        }
+        const result = session.applyScan();
+        clearScan();
+        publishSessionState(result.summary, result.ok);
+      },
+      scanTarget(face) {
+        session.setScanTarget(face);
+        clearScan();
+        const target = session.target;
+        publishSessionState(
+          target ? `Escaneo: coloca la cara ${target} dentro del cuadrado.` : "Escaneo: todas las caras leídas; pulsa Aplicar.",
+          false,
+        );
+      },
+      autoProfile() {
+        // Prefer locked readouts (stable cube); fall back to the latest raw readout when the
+        // cube never locked (e.g. a different brand of stickers far from the standard palette).
+        const pool = recentReadouts.length
+          ? recentReadouts.slice(-8)
+          : session.rawReadout
+            ? [session.rawReadout]
+            : [];
+        const result = autoCalibrateProfile(pool, profileRef.current);
+        if (!result || result.seen.length < 2) {
+          const text = "Auto-calibración: mantén el cubo con las caras U, F y R dentro del cuadrado y vuelve a pulsar.";
+          applyStatus(phaseRef.current, text, { message: text });
+          return;
+        }
+        applyProfile(result.profile);
+        publishSessionState(`Perfil auto-calibrado con ${result.seen.length} color(es) de los centros.`, calibratedRef.current);
+      },
+      resetProfile() {
+        applyProfile(standardProfile());
+        publishSessionState("Perfil de color restablecido al estándar WCA.", calibratedRef.current);
+      },
+      republish() {
+        lastStatusKey = "";
+        if (lastRes) publish(lastRes, performance.now(), true);
+        else applyStatus(phaseRef.current, statusTextRef.current, {});
+      },
+    };
+    loopApiRef.current = api;
+
+    // requestAnimationFrame keeps the loop alive across video track swaps (camera selector):
+    // pending requestVideoFrameCallback requests are dropped when `video.srcObject` changes.
+    // The SAMPLE_INTERVAL_MS gate below still limits sampling to ~12–14 fps.
     const schedule = () => {
       if (disposed) return;
-      if (typeof video.requestVideoFrameCallback === "function") vfcId = video.requestVideoFrameCallback(onFrame);
-      else rafId = requestAnimationFrame(onFrame);
-    };
-
-    const requestAutoAlign = () => {
-      const aligner = alignerRef.current;
-      if (!aligner || aligner.isBusy || !alignCanvas) return;
-      const image = captureSmall(video, alignCanvas, AUTO_ALIGN_WIDTH);
-      if (!image) return;
-      const alignAspect = image.width / image.height;
-      const startGuide = guideUsed;
-      // Seed the pose search with the detected cube box of the frame being analysed.
-      const hint = smoothedBox && boxLostFrames === 0 ? { ...smoothedBox } : null;
-      void aligner.align(image, TRACK_N, sync.scramble, alignAspect, startGuide, hint).then((aligned) => {
-        if (disposed || runToken !== runTokenRef.current || !activeRef.current || paletteRef.current) return;
-        if (!aligned || aligned.score < AUTO_ALIGN_MIN_SCORE || !calibrationMatches(aligned.quality)) return;
-        // `aligned.guide` is already clamped to the frame's aspect and its palette was
-        // computed from those exact quads, so keep it untouched.
-        const fitted = aligned.guide;
-        guideUsed = fitted;
-        guideRef.current = fitted;
-        setGuide(fitted);
-        saveGuide(fitted);
-        faces = facesForGuide(fitted, frameAspect());
-        paletteRef.current = aligned.palette;
-        // Anchor the follow transform to the box of the frame the guide was fitted on.
-        anchor = hint ? { box: hint, guide: fitted } : null;
-        pushScan(aligned.classified, aligned.quality.matched, aligned.quality.known, aligned.quality.total);
-        lockCalibration("Cubo detectado y colores calibrados. Gira el cubo con normalidad: cada giro se envía al ordenador.", 0);
-      });
+      rafId = requestAnimationFrame(onFrame);
     };
 
     const onFrame = (now: number) => {
@@ -1047,13 +1417,12 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       }
       ctx.drawImage(video, 0, 0, cw, ch);
       const image = ctx.getImageData(0, 0, cw, ch);
+      const aspectNow = cw / ch;
+      const scanning = session.scanning;
+      const aligning = session.aligning;
 
-      const tr = trackerRef.current;
-      if (!tr) return;
-      const aspect = cw / ch;
-
-      // 1) Locate the cube in this frame: the hidden box drives the detection square that
-      //    follows it around the image (no rectangle is drawn over the camera).
+      // 1) Locate the cube in this frame: the hidden box keeps the detection square glued
+      //    to the cube as it moves around the image.
       const rawBox = locateCubeBox(image);
       if (rawBox) {
         smoothedBox = smoothCubeBox(smoothedBox, rawBox);
@@ -1065,99 +1434,94 @@ export function MobileCamera({ room }: { room: RoomApi }) {
         if (boxLostFrames >= 14) smoothedBox = null;
       }
 
-      // The user may have dragged/resized the guide while calibrating: sample the new quads
-      // right away and give auto-fit a fresh start instead of overwriting their change.
-      if (!paletteRef.current && guideRef.current !== guideUsed) {
-        guideUsed = clampLiveGuide(guideRef.current, aspect);
-        faces = facesForGuide(guideUsed, aspect);
-        autoTriesRef.current = 0;
-        lastAutoFrameRef.current = -Infinity;
-      }
-
-      // 2) Once colours are calibrated, carry the sampling guide with the cube so it can be
-      //    moved or brought closer/farther without ever re-framing manually.
-      if (paletteRef.current) {
-        if (smoothedBox && boxLostFrames === 0) {
-          if (!anchor) {
-            anchor = { box: smoothedBox, guide: guideUsed };
-          } else {
-            const target = followGuide(anchor.guide, anchor.box, smoothedBox, aspect);
-            const next = clampLiveGuide(blendGuide(guideUsed, target, 0.48), aspect);
-            const moved =
-              Math.abs(next.scale - guideUsed.scale) > 0.0012 ||
-              Math.abs(next.dx - guideUsed.dx) > 0.0006 ||
-              Math.abs(next.dy - guideUsed.dy) > 0.0006;
-            if (moved) {
-              guideUsed = next;
-              faces = facesForGuide(guideUsed, aspect);
-              guideRef.current = guideUsed;
-              setGuide(guideUsed);
+      if (!scanning) {
+        // The guide can still be refined before the cube locks; sample the new quads at once.
+        if (aligning && guideRef.current !== guideUsed) {
+          guideUsed = clampLiveGuide(guideRef.current, aspectNow);
+          faces = facesForGuide(guideUsed, aspectNow);
+        }
+        // Once tracking, carry the sampling guide with the cube so it can be moved freely.
+        if (!aligning) {
+          if (smoothedBox && boxLostFrames === 0) {
+            if (!anchor) {
+              anchor = { box: smoothedBox, guide: guideUsed };
+            } else {
+              const target = followGuide(anchor.guide, anchor.box, smoothedBox, aspectNow);
+              const next = clampLiveGuide(blendGuide(guideUsed, target, 0.48), aspectNow);
+              const moved =
+                Math.abs(next.scale - guideUsed.scale) > 0.0012 ||
+                Math.abs(next.dx - guideUsed.dx) > 0.0006 ||
+                Math.abs(next.dy - guideUsed.dy) > 0.0006;
+              if (moved) {
+                guideUsed = next;
+                faces = facesForGuide(guideUsed, aspectNow);
+                guideRef.current = guideUsed;
+                setGuide(guideUsed);
+              }
             }
+          } else if (!smoothedBox) {
+            anchor = null;
           }
-        } else if (!smoothedBox) {
-          // The cube was out of sight long enough: when it comes back, follow from wherever
-          // the guide is now instead of snapping back to the old anchor.
-          anchor = null;
         }
       }
-      const raw = sampleCalibrationRGB(image, faces, TRACK_N);
 
-      if (!paletteRef.current) {
-        calibFramesRef.current++;
-        const expected = expectedRef.current;
-        if (!expected) return;
-
-        // 1) Calibrate directly with the guide currently on screen.
-        const palette = calibratePalette(TRACK_N, faces, expected, raw);
-        const classified = classifyFaceSamples(raw, palette);
-        const quality = calibrationQuality(classified, expected, faceNames, TRACK_N);
-        pushScan(classified, quality.matched, quality.known, quality.total);
-        if (calibrationMatches(quality)) {
-          paletteRef.current = palette;
-          anchor = smoothedBox && boxLostFrames === 0 ? { box: smoothedBox, guide: guideUsed } : null;
-          lockCalibration("Colores calibrados. Gira el cubo con normalidad: cada giro se envía al ordenador.", 0);
-          return;
+      // 2) Fit the guide automatically in the existing worker while the cube is not yet
+      //    aligned. This only frames the cube; colours come from the CIELAB profile, so
+      //    there is no blocking per-face palette calibration.
+      if (!scanning && aligning && now - lastAlignTry >= 1800) {
+        lastAlignTry = now;
+        const aligner = alignerRef.current;
+        if (aligner && !aligner.isBusy && alignCanvas) {
+          const aimg = captureSmall(video, alignCanvas, AUTO_ALIGN_WIDTH);
+          if (aimg) {
+            const alignAspect = aimg.width / aimg.height;
+            const startGuide = guideUsed;
+            const hint = smoothedBox && boxLostFrames === 0 ? { ...smoothedBox } : null;
+            void aligner.align(aimg, TRACK_N, sync.scramble, alignAspect, startGuide, hint).then((aligned) => {
+              if (disposed || !activeRef.current || !session.aligning) return;
+              if (!aligned || aligned.score < AUTO_ALIGN_MIN_SCORE || !calibrationMatches(aligned.quality)) return;
+              guideUsed = aligned.guide;
+              guideRef.current = aligned.guide;
+              setGuide(aligned.guide);
+              saveGuide(aligned.guide);
+              faces = facesForGuide(aligned.guide, frameAspect());
+              anchor = hint ? { box: hint, guide: aligned.guide } : null;
+            });
+          }
         }
-
-        // 2) The cube is not under the guide (or is seen at a different angle): fit the
-        //    guide to the cube automatically (in a worker) instead of staying stuck.
-        const alignEvery = autoTriesRef.current < AUTO_ALIGN_FAST_TRIES ? AUTO_ALIGN_FAST_MS : AUTO_ALIGN_SLOW_MS;
-        if (now - lastAutoFrameRef.current >= alignEvery) {
-          lastAutoFrameRef.current = now;
-          autoTriesRef.current++;
-          requestAutoAlign();
-        }
-
-        if (calibFramesRef.current === 12) {
-          applyStatus(
-            "calibrating",
-            "Localizando el cubo y sus colores… manténlo quieto con las caras U, F y R visibles.",
-            { calibrated: false },
-          );
-        } else if (calibFramesRef.current === 45) {
-          applyStatus(
-            "calibrating",
-            "Aún no se reconoce el cubo: muéstralo mezclado según el scramble con las caras U, F y R visibles o pulsa «Reiniciar seguimiento».",
-            { calibrated: false },
-          );
-        }
-        return;
       }
 
-      const tracked = classifyFaceSamples(raw, paletteRef.current);
-      const readout = calibrationQuality(tracked, tr.state, faceNames, TRACK_N);
-      pushScan(tracked, readout.matched, readout.known, readout.total);
-      const result = tr.process(tracked, now);
-      if (result.moves.length > 0) {
-        movesCountRef.current += result.moves.length;
-        const last = result.moves[result.moves.length - 1].move;
-        const solved = result.solved || tr.state.isSolved();
+      // 3) One pipeline step: CIELAB readout → presence gate → tracker / scan session.
+      const scanQuad = scanSquareQuad(aspectNow, 0.62);
+      const res = session.process({ image, faces, now, scanQuad: scanning ? scanQuad : undefined });
+      lastRes = res;
+      updateInfo(res);
+
+      // Overlay: paint only what the presence gate locked (never noise / background).
+      if (res.paint) {
+        let known = 0;
+        let total = 0;
+        for (const face of Object.keys(res.paint) as Face[]) {
+          const arr = res.paint[face] ?? [];
+          total += arr.length;
+          for (const c of arr) if (c >= 0) known++;
+        }
+        const matched = res.step && !session.scanning ? Math.max(0, known - res.step.mismatch) : known;
+        pushScan(res.paint, matched, known, total);
+      } else {
+        clearScan();
+      }
+
+      // Accepted turns / whole-cube rotations go to the authoritative state and the laptop.
+      if (res.moves.length > 0) {
+        movesCountRef.current += res.moves.length;
+        const last = res.moves[res.moves.length - 1].move;
+        const solved = res.solved || session.tracker.state.isSolved();
         lastMoveRef.current = last;
-        setMoves((old) => [...old, ...result.moves]);
+        setMoves((old) => [...old, ...res.moves]);
         flashMove(solved ? "✔" : last);
-        // Live summary: turns, pauses (gaps between detected turns), rotations and TPS.
         const localT = Math.max(0, Math.round(now - solveStartMs));
-        for (const m of result.moves) localMoves.push({ move: m.move, t: localT, confidence: m.confidence });
+        for (const m of res.moves) localMoves.push({ move: m.move, t: localT, confidence: m.confidence });
         const meta = analyzeMoves(localMoves, sync.event, Math.max(1, localT), sync.scramble);
         const nextStats: CameraStats = {
           htm: meta.htm,
@@ -1170,33 +1534,22 @@ export function MobileCamera({ room }: { room: RoomApi }) {
         camStatsRef.current = nextStats;
         setCamStats(nextStats);
         // The laptop timestamps each move with its own clock; the phone time is not used.
-        for (const m of result.moves) room.publishCameraMove(m.move, 0);
-        applyStatus(
-          "tracking",
-          solved
-            ? `¡Cubo resuelto! Último giro: ${result.moves.map((m) => m.move).join(" ")}`
-            : `Giro detectado: ${result.moves.map((m) => m.move).join(" ")}`,
-          {
-            calibrated: true,
-            moves: movesCountRef.current,
-            lastMove: last,
-            solved,
-          },
-        );
-      } else if (result.lost && phaseRef.current !== "lost") {
-        applyStatus("lost", "Seguimiento perdido: reorienta el cubo o pulsa «Reiniciar seguimiento».", { calibrated: true });
-      } else if (!result.lost && phaseRef.current === "lost" && result.matched) {
-        applyStatus("tracking", "Seguimiento recuperado. Los giros se envían al ordenador.", { calibrated: true });
+        for (const m of res.moves) room.publishCameraMove(m.move, 0);
       }
+
+      publish(res, now);
     };
 
     schedule();
     return () => {
       disposed = true;
-      if (vfcId && typeof video.cancelVideoFrameCallback === "function") video.cancelVideoFrameCallback(vfcId);
       cancelAnimationFrame(rafId);
       runTokenRef.current++;
       alignerRef.current?.dispose();
+      if (loopApiRef.current === api) loopApiRef.current = null;
+      if (liveRef.current === session) liveRef.current = null;
+      lastCellsRef.current = null;
+      lastReadoutRef.current = null;
       trackerRef.current = null;
       paletteRef.current = null;
       expectedRef.current = null;
@@ -1208,7 +1561,12 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       setMoves([]);
       resetCamStats();
       if (!guideRestartRef.current && activeRef.current && mountedRef.current && room.role === "camera" && room.status === "open") {
-        applyStatus("idle", "Solve detenido en el ordenador. Listo para el siguiente: pulsa Start allí.", { calibrated: false });
+        applyStatus("idle", "Solve detenido en el ordenador. Listo para el siguiente: pulsa Start allí.", {
+          calibrated: false,
+          lock: "NO_CUBE",
+          confidence: 0,
+          doubtful: 0,
+        });
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1471,13 +1829,46 @@ export function MobileCamera({ room }: { room: RoomApi }) {
   }, [active, room.cameraWatch, room.publishCameraFrame]);
 
   const isSync = Boolean(room.cameraStart);
-  /* The guide can be moved while idle or calibrating; once colours are locked and moves
-     are being detected, changing the quads would invalidate the tracked state. */
-  const canAdjustGuide = active && (!isSync || phase === "calibrating");
+  const scanMode =
+    liveInfo.state === "scanning" ||
+    liveInfo.state === "scan_ready" ||
+    liveInfo.state === "scan_invalid" ||
+    (isSync && liveInfo.scanTarget !== null);
+  /* The guide can be moved while idle or before the cube locks; once tracking is live,
+     changing the quads would invalidate the tracked state. */
+  const canAdjustGuide = active && !scanMode && (!isSync || liveInfo.aligning);
   const phaseLabel =
-    phase === "tracking" ? "En vivo" : phase === "calibrating" ? "Calibrando" : phase === "lost" ? "Perdido" : phase === "unsupported" ? "No disponible" : active ? "Cámara activa" : "Lista";
+    phase === "tracking"
+      ? "En vivo"
+      : phase === "no_cube"
+        ? "Sin cubo"
+        : phase === "low_confidence"
+          ? "Baja confianza"
+          : phase === "paused_resync"
+            ? "Pausa · resync"
+            : phase === "calibrating"
+              ? scanMode
+                ? "Escaneando"
+                : "Calibrando"
+              : phase === "lost"
+                ? "Perdido"
+                : phase === "unsupported"
+                  ? "No disponible"
+                  : active
+                    ? "Cámara activa"
+                    : "Lista";
   const scanOk = Boolean(scan && scan.total > 0 && scan.matched >= scan.total - 1);
-  const scanningBeam = active && (phase === "calibrating" || (phase === "idle" && scan !== null && !scanOk));
+  const scanningBeam = active && !scanMode && (phase === "no_cube" || phase === "low_confidence" || (phase === "idle" && scan !== null && !scanOk));
+  const presence = presenceLabel(liveInfo.presence);
+  const scanQuad = useMemo(() => scanSquareQuad(aspect, 0.62), [aspect]);
+  const scanCells = useMemo(() => {
+    if (!scan) return null;
+    const first = Object.values(scan.cells)[0];
+    return first ?? null;
+  }, [scan]);
+  const scanTone: "scanning" | "ready" | "invalid" =
+    liveInfo.state === "scan_ready" ? "ready" : liveInfo.state === "scan_invalid" ? "invalid" : "scanning";
+  const badgeTone = !active ? "idle" : phase === "tracking" ? "connected" : phase === "unsupported" ? "connecting" : "connecting";
 
   const onPreviewPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!canAdjustGuide) return;
@@ -1496,10 +1887,12 @@ export function MobileCamera({ room }: { room: RoomApi }) {
     if (!drag || drag.id !== e.pointerId || !canAdjustGuide) return;
     const rect = e.currentTarget.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
-    // Guide offsets are in video-height units, so both axes use the preview height.
+    // Guide offsets are in video-height units, so both axes use the preview height. When the
+    // preview is mirrored (presentation only) a rightward drag moves the guide left in the
+    // unmirrored sampling coordinates.
     commitGuide({
       ...drag.base,
-      dx: drag.base.dx + (e.clientX - drag.x) / rect.height,
+      dx: drag.base.dx + (mirror ? -1 : 1) * ((e.clientX - drag.x) / rect.height),
       dy: drag.base.dy + (e.clientY - drag.y) / rect.height,
     });
   };
@@ -1525,11 +1918,11 @@ export function MobileCamera({ room }: { room: RoomApi }) {
           <h2>Cámara del móvil · scanner en directo</h2>
           <p>El ordenador controla el timer; este móvil enfoca el cubo, detecta los giros y los transmite.</p>
         </div>
-        <span className={`conn-badge ${active ? (phase === "lost" || phase === "unsupported" ? "connecting" : "connected") : "idle"}`}>{phaseLabel}</span>
+        <span className={`conn-badge ${badgeTone}`}>{phaseLabel}</span>
       </header>
       <div className="mobile-camera-body">
         <div
-          className={`camera-preview ${canAdjustGuide ? "adjustable" : ""}`}
+          className={`camera-preview ${canAdjustGuide ? "adjustable" : ""} ${mirror ? "mirrored" : ""}`}
           style={{ aspectRatio: String(aspect) }}
           onPointerDown={onPreviewPointerDown}
           onPointerMove={onPreviewPointerMove}
@@ -1537,15 +1930,16 @@ export function MobileCamera({ room }: { room: RoomApi }) {
           onPointerCancel={onPreviewPointerEnd}
         >
           <video ref={videoRef} muted playsInline />
-          {active && (
+          {active && !scanMode && (
             <CameraGuide
               aspect={aspect}
               guide={guide}
-              faded={phase === "tracking" || phase === "lost"}
+              faded={phase === "tracking" || phase === "paused_resync" || phase === "lost"}
               cells={scan?.cells ?? null}
-              scanning={phase === "calibrating"}
+              scanning={phase === "no_cube" || phase === "low_confidence"}
             />
           )}
+          {active && scanMode && <ScanSquare aspect={aspect} quad={scanQuad} cells={scanCells} tone={scanTone} />}
           {scanningBeam && <span className="camera-scan-beam" aria-hidden="true" />}
           {active && flash && (
             <span key={flash.id} className="camera-move-flash" aria-hidden="true">
@@ -1564,13 +1958,25 @@ export function MobileCamera({ room }: { room: RoomApi }) {
               <i /> {room.cameraWatch ? "El ordenador está viendo esta cámara" : isSync ? "Solve sincronizado" : "Esperando al ordenador"}
             </span>
           )}
-          {active && scan && (
+          {active && (
+            <span className={`camera-lock-chip ${presence.tone}`}>
+              {presence.label} · {Math.round((scanMode ? liveInfo.readConfidence : liveInfo.confidence) * 100)}%
+            </span>
+          )}
+          {active && scan && !scanMode && (
             <span className={`camera-scan-chip ${scanOk ? "ok" : ""}`}>
               <ScanLine size={11} /> {scan.matched}/{scan.total} pegatinas
             </span>
           )}
+          {active && scanMode && (
+            <span className={`camera-scan-chip ${liveInfo.scanValid ? "ok" : ""}`}>
+              <ScanLine size={11} />{" "}
+              {liveInfo.scanTarget ? `Cara ${liveInfo.scanTarget}` : liveInfo.scanComplete ? (liveInfo.scanValid ? "Escaneo válido" : "Revisar celdas") : "Escaneando"} ·{" "}
+              {liveInfo.scanDone.length}/6 caras
+            </span>
+          )}
         </div>
-        {active && (
+        {active && !scanMode && (
           <div className={`camera-frame-tools ${canAdjustGuide ? "" : "locked"}`}>
             <label className="camera-frame-size">
               <span>
@@ -1597,8 +2003,8 @@ export function MobileCamera({ room }: { room: RoomApi }) {
             </button>
             <small>
               {canAdjustGuide
-                ? "Arrastra sobre la imagen para encajar el cuadrado en las caras U (arriba), F (izquierda) y R (derecha) del cubo; después seguirá al cubo automáticamente."
-                : "El cuadrado sigue al cubo mientras se detectan giros. Pulsa «Reiniciar seguimiento» para poder ajustarlo a mano."}
+                ? "Arrastra sobre la imagen para encajar el cuadrado en las caras U (arriba), F (izquierda) y R (derecha) del cubo. No hace falta calibrar colores: el perfil CIELAB funciona desde el primer frame."
+                : "El cuadrado sigue al cubo mientras se detectan giros. Pulsa «Reiniciar seguimiento» para volver a encuadrarlo."}
             </small>
           </div>
         )}
@@ -1608,10 +2014,42 @@ export function MobileCamera({ room }: { room: RoomApi }) {
               <button className="btn danger-ghost" onClick={() => stop()}>
                 <CameraOff size={15} /> Detener cámara
               </button>
-              {isSync && phase !== "calibrating" && (
-                <button className="btn ghost" onClick={recalibrate} title="Volver a calibrar los colores del cubo con la imagen actual">
-                  <RefreshCw size={15} /> Recalibrar colores
+              <button className="btn ghost" onClick={() => toggleMirror()} title="Espejar solo la vista previa (el análisis no cambia)">
+                <FlipHorizontal2 size={15} /> {mirror ? "Espejo: sí" : "Espejo: no"}
+              </button>
+              <button className="btn ghost" onClick={autoCalibrateNow} title="Ajuste opcional con los centros visibles (U, F, R)">
+                <Sparkles size={15} /> Auto-calibrar color
+              </button>
+              {isSync && !scanMode && (
+                <button className="btn ghost" onClick={startScanNow} title="Leer las 6 caras para fijar el estado inicial sin depender del scramble">
+                  <ScanLine size={15} /> Escanear 6 caras
                 </button>
+              )}
+              {isSync && scanMode && (
+                <>
+                  <button className="btn ghost" onClick={cancelScanNow}>
+                    <X size={15} /> Cancelar escaneo
+                  </button>
+                  <button className="btn primary" onClick={applyScanNow} disabled={!liveInfo.scanComplete}>
+                    <Check size={15} /> Aplicar escaneo
+                  </button>
+                </>
+              )}
+              {isSync && phase === "paused_resync" ? (
+                <>
+                  <button className="btn primary" onClick={resyncNow} title="Comprobar que el cubo coincide con el estado guardado">
+                    <RefreshCw size={15} /> Resync
+                  </button>
+                  <button className="btn ghost" onClick={togglePause} title="Reanudar conservando el último estado válido">
+                    <Play size={15} /> Reanudar
+                  </button>
+                </>
+              ) : (
+                isSync && (
+                  <button className="btn ghost" onClick={togglePause} title="Pausar el seguimiento conservando el último estado válido">
+                    <Pause size={15} /> Pausa
+                  </button>
+                )
               )}
               {isSync && (
                 <button className="btn ghost" onClick={restartTracking} title="Reiniciar el seguimiento desde el estado del scramble">
@@ -1638,6 +2076,88 @@ export function MobileCamera({ room }: { room: RoomApi }) {
           )}
           <span className="camera-status">{status}</span>
         </div>
+        {cameras.length > 0 && (
+          <label className="camera-device-pick">
+            <Camera size={14} />
+            <span>Cámara</span>
+            <select
+              value={cameraIndex}
+              onChange={(e) => void selectCamera(Number(e.target.value))}
+              disabled={starting}
+              aria-label="Selector de cámara del móvil"
+            >
+              {cameras.map((cam, i) => (
+                <option key={cam.id || i} value={i}>
+                  {cam.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {active && (
+          <div className="camera-live-panel">
+            <div className="camera-live-row">
+              <span className={`camera-lock-pill ${presence.tone}`}>{presence.label}</span>
+              <span className="camera-live-meter" aria-label="Confianza de presencia">
+                <i style={{ width: `${Math.round(liveInfo.confidence * 100)}%` }} />
+              </span>
+              <b>{Math.round(liveInfo.confidence * 100)}%</b>
+            </div>
+            <div className="camera-live-tags">
+              <span>Lectura {Math.round(liveInfo.readConfidence * 100)}%</span>
+              <span className={liveInfo.doubtful > 0 ? "warn" : ""}>Dudosas {liveInfo.doubtful}</span>
+              <span>
+                Perfil {profileKindLabel(profile.kind).toLowerCase()}
+              </span>
+              {isSync && <span>{scanMode ? `Escaneo ${liveInfo.scanDone.length}/6` : "Seguimiento en vivo"}</span>}
+            </div>
+          </div>
+        )}
+        <details className="camera-fine">
+          <summary>
+            <SlidersHorizontal size={14} /> Ajuste fino de color (opcional)
+          </summary>
+          <p>
+            Solo hace falta si algún color se confunde de forma persistente con la luz de tu habitación. El ajuste se guarda en este móvil; «Auto-calibrar color»
+            usa los centros de las caras visibles (U, F, R) y no bloquea el inicio.
+          </p>
+          <div className="camera-fine-grid">
+            {COLOR_NAMES.map((name, color) => (
+              <div key={name} className="camera-fine-row">
+                <span className="camera-fine-swatch" style={{ background: paletteSwatch(profile, color) }} />
+                <span className="camera-fine-name">{name}</span>
+                <input
+                  type="range"
+                  min={-80}
+                  max={80}
+                  step={2}
+                  value={Math.round(profile.palette[color].a)}
+                  aria-label={`${name}: eje a`}
+                  onChange={(e) =>
+                    applyProfile(tuneProfileColor(profile, color, { a: Number(e.target.value) - profile.palette[color].a }))
+                  }
+                />
+                <input
+                  type="range"
+                  min={-80}
+                  max={80}
+                  step={2}
+                  value={Math.round(profile.palette[color].b)}
+                  aria-label={`${name}: eje b`}
+                  onChange={(e) =>
+                    applyProfile(tuneProfileColor(profile, color, { b: Number(e.target.value) - profile.palette[color].b }))
+                  }
+                />
+              </div>
+            ))}
+          </div>
+          <button
+            className="btn ghost"
+            onClick={resetProfileNow}
+          >
+            <RotateCcw size={14} /> Restablecer perfil estándar
+          </button>
+        </details>
         {error && (
           <p className="camera-error">
             <CircleAlert size={14} />
@@ -1696,10 +2216,10 @@ export function MobileCamera({ room }: { room: RoomApi }) {
           compact
         />
         <p className="camera-note">
-          No hace falta escribir el scramble en el teléfono: viaja automáticamente al pulsar Start en el ordenador. El cuadrado de detección sigue al cubo y puede arrastrarse
-          (o cambiarse de tamaño) hasta que las tres caras dibujadas encajen con las caras superior (U), frontal (F) y derecha (R) del cubo; el ajuste se guarda en este móvil. El
-          scanner colorea cada pegatina según el color detectado y muestra un aviso con cada giro; si el seguimiento se pierde, reorienta el cubo o pulsa «Reiniciar seguimiento».
-          La detección visual es experimental y puede necesitar correcciones.
+          El scramble viaja automáticamente al pulsar Start en el ordenador. La orientación del cubo se detecta sola (24 rotaciones) y cada giro U/R/F/L/D/B o
+          reorientación x/y/z se confirma durante varios frames y con histéresis antes de enviarse, de modo que el ruido no inventa piezas. Si el cubo se pierde, el
+          seguimiento entra en pausa y conserva el último estado válido hasta pulsar Resync o girar el cubo a una posición reconocible. La lectura de color es
+          experimental: con reflejos extremos o cubos stickerless muy brillantes pueden quedar celdas dudosas que se corrigen con un clic desde el ordenador.
         </p>
         <canvas ref={canvasRef} hidden />
         <canvas ref={frameCanvasRef} hidden />
