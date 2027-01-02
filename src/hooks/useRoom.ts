@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { EventId, MoveToken } from "../../shared/types";
 import {
   RoomClient,
+  type CameraCommand,
+  type CameraCommandEvent,
   type CameraPeerStatus,
   type PresenceCounts,
   type RoomRole,
@@ -77,6 +79,8 @@ export function useRoom() {
   const [cameraStatus, setCameraStatus] = useState<CameraPeerStatus | null>(null);
   const [cameraFrame, setCameraFrame] = useState<string | null>(null);
   const [cameraWatch, setCameraWatchState] = useState(false);
+  const [cameraCommand, setCameraCommand] = useState<CameraCommandEvent | null>(null);
+  const cameraCommandSeqRef = useRef(0);
   const [deviceName] = useState(defaultDeviceName);
   const clientRef = useRef<RoomClient | null>(null);
   const roleRef = useRef<RoomRole | null>(null);
@@ -109,6 +113,7 @@ export function useRoom() {
       setCameraStatus(null);
       setCameraFrame(null);
       setCameraWatchState(false);
+      setCameraCommand(null);
       lastCameraFrameTsRef.current = 0;
 
       client.connect({
@@ -275,6 +280,12 @@ export function useRoom() {
           if (roleRef.current !== "camera") return;
           setCameraWatchState(on);
         },
+        onCameraCommand: (command) => {
+          if (clientRef.current !== client) return;
+          if (roleRef.current !== "camera") return;
+          cameraCommandSeqRef.current += 1;
+          setCameraCommand({ command, nonce: cameraCommandSeqRef.current });
+        },
       });
     },
     [deviceName],
@@ -296,6 +307,7 @@ export function useRoom() {
     setCameraStatus(null);
     setCameraFrame(null);
     setCameraWatchState(false);
+    setCameraCommand(null);
     lastCameraFrameTsRef.current = 0;
   }, []);
 
@@ -368,6 +380,12 @@ export function useRoom() {
     c.setCameraWatch(on);
   }, []);
 
+  const publishCameraCommand = useCallback((command: CameraCommand) => {
+    const c = clientRef.current;
+    if (!c || roleRef.current !== "source") return;
+    c.publishCameraCommand(command);
+  }, []);
+
   useEffect(() => {
     return () => {
       clientRef.current?.close();
@@ -389,11 +407,13 @@ export function useRoom() {
     cameraStatus,
     cameraFrame,
     cameraWatch,
+    cameraCommand,
     publishPrepare,
     publishCameraMove,
     publishCameraStatus,
     publishCameraFrame,
     setCameraWatch,
+    publishCameraCommand,
     deviceName,
     join,
     leave,

@@ -93,6 +93,21 @@ const permCache = new Map<string, Int32Array>();
 export function permutationForMove(n: number, move: string, parsed?: ParsedMove): Int32Array | null {
   const pm = parsed ?? parseMove(move, n);
   if (!pm || pm.kind === "rotation") return null;
+  return layerPermutation(n, pm);
+}
+
+/**
+ * Whole-cube reorientation (`x`, `y`, `z`, primes and halves) as a facelet permutation:
+ * every layer turns, so the result maps where each sticker of the rotated cube comes from.
+ * Returns null for non-rotation notation.
+ */
+export function rotationPermutation(n: number, move: string, parsed?: ParsedMove): Int32Array | null {
+  const pm = parsed ?? parseMove(move, n);
+  if (!pm || pm.kind !== "rotation") return null;
+  return layerPermutation(n, pm);
+}
+
+function layerPermutation(n: number, pm: ParsedMove): Int32Array | null {
   const cacheKey = `${n}|${pm.notation}`;
   const cached = permCache.get(cacheKey);
   if (cached) return cached;

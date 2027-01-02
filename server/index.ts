@@ -215,10 +215,40 @@ function attachWebSocketHandlers(target: WebSocketServer) {
       if (type === "camera-status") {
         if (role !== "camera") return;
         const clean: Record<string, unknown> = { type: "camera-status", from: name };
-        for (const key of ["state", "active", "calibrated", "moves", "lastMove", "message", "event"]) {
+        for (const key of [
+          "state",
+          "active",
+          "calibrated",
+          "moves",
+          "htm",
+          "pauses",
+          "rotations",
+          "tps",
+          "lastMove",
+          "solved",
+          "message",
+          "event",
+          "confidence",
+          "lock",
+          "doubtful",
+          "profile",
+          "mirror",
+          "cameras",
+          "cameraIndex",
+          "cube",
+        ]) {
           if (msg[key] !== undefined) clean[key] = msg[key];
         }
         sendToRole(room, "source", clean);
+        return;
+      }
+      if (type === "camera-cmd") {
+        if (role !== "source") return;
+        const clean: Record<string, unknown> = { type: "camera-cmd", from: name, to: "camera", cmd: String(msg.cmd || "").slice(0, 24) };
+        for (const key of ["on", "index", "action", "face", "color"]) {
+          if (msg[key] !== undefined) clean[key] = msg[key];
+        }
+        sendToRole(room, "camera", clean);
         return;
       }
       if (type === "camera-frame") {

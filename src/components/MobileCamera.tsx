@@ -1,9 +1,41 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { Camera, CameraOff, CircleAlert, Move, RefreshCw, RotateCcw, ScanLine, Wifi } from "lucide-react";
-import { FACE_HEX, FACE_RGB, applyAlgToSolved, type CubeState } from "../lib/cubeState";
+import {
+  Camera,
+  CameraOff,
+  Check,
+  CircleAlert,
+  FlipHorizontal2,
+  Move,
+  Pause,
+  Play,
+  RotateCcw,
+  ScanLine,
+  SlidersHorizontal,
+  Sparkles,
+  Wifi,
+  X,
+} from "lucide-react";
+import { FACE_HEX, FACE_RGB, applyAlgToSolved, type CubeState, type FaceLetter } from "../lib/cubeState";
 import { analyzeMoves } from "../lib/analysis";
 import { formatMs } from "../lib/format";
 import { tokenizeAlg } from "../lib/notation";
+import {
+  DOUBTFUL_CONFIDENCE,
+  autoCalibrateProfile,
+  loadColorProfile,
+  paletteSwatch,
+  profileKindLabel,
+  readoutCells,
+  saveColorProfile,
+  standardProfile,
+  tuneProfileColor,
+  type CellRead,
+  type ColorProfile,
+  type FrameReadout,
+} from "../lib/color";
+import { LiveCubeSession, scanSquareQuad, type LiveFrameResult, type LiveSurfaceState } from "../lib/liveVision";
+import { presenceLabel, type PresenceState } from "../lib/presence";
+import type { CubeScanPayload } from "../lib/cubeScan";
 import {
   DEFAULT_LIVE_GUIDE,
   LIVE_GUIDE_SCALE_MAX,
@@ -30,7 +62,7 @@ import {
   type RGB,
 } from "../lib/vision";
 import { AutoAligner } from "../lib/alignClient";
-import type { CameraPeerState, CameraPeerStatus } from "../lib/bridge";
+import type { CameraDeviceOption, CameraPeerState, CameraPeerStatus } from "../lib/bridge";
 import type { RoomApi } from "../hooks/useRoom";
 import { CubeSimulation } from "./CubeSimulation";
 import type { CalibrationFace, Face, MoveToken } from "../../shared/types";
@@ -52,6 +84,8 @@ const AUTO_ALIGN_WIDTH = 224;
 const CAPTURE_WIDTH = 640;
 const CAPTURE_HEIGHT = 480;
 const GUIDE_KEY = "turnlab.cameraGuide.v1";
+const MIRROR_KEY = "turnlab.cameraMirror.v1";
+const CAMERA_KEY = "turnlab.cameraDevice.v1";
 const GUIDE_RESTART_DELAY_MS = 350;
 /**
  * Auto-fit while calibrating: tries start quickly (so a cube already in frame locks at
@@ -83,6 +117,93 @@ interface CameraStats {
 }
 
 const EMPTY_CAMERA_STATS: CameraStats = { htm: 0, pauses: 0, longestPause: 0, rotations: 0, tps: 0, doubles: 0 };
+
+/** Live pipeline telemetry shown on the phone and mirrored to `/solve`. */
+interface LiveInfo {
+  state: LiveSurfaceState;
+  presence: PresenceState;
+  confidence: number;
+  readConfidence: number;
+  doubtful: number;
+  message: string;
+  scanTarget: FaceLetter | null;
+  scanDone: FaceLetter[];
+  scanComplete: boolean;
+  scanValid: boolean;
+}
+
+const EMPTY_LIVE_INFO: LiveInfo = {
+  state: "no_cube",
+  presence: "NO_CUBE",
+  confidence: 0,
+  readConfidence: 0,
+  doubtful: 0,
+  message: "",
+  scanTarget: null,
+  scanDone: [],
+  scanComplete: false,
+  scanValid: false,
+};
+
+/** Imperative controls exposed by the running tracking loop to the room commands. */
+interface LoopApi {
+  restart: () => void;
+  pause: () => void;
+  resume: () => void;
+  resync: () => void;
+  correct: (face: FaceLetter, index: number, color: number) => void;
+  scan: (action: "start" | "cancel" | "apply") => void;
+  scanTarget: (face: FaceLetter | null) => void;
+  autoProfile: () => void;
+  resetProfile: () => void;
+  republish: () => void;
+}
+
+function loadMirror(): boolean {
+  try {
+    return localStorage.getItem(MIRROR_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function loadSavedCamera(): string {
+  try {
+    return localStorage.getItem(CAMERA_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function surfaceToPeerState(state: LiveSurfaceState): CameraPeerState {
+  switch (state) {
+    case "tracking":
+      return "tracking";
+    case "paused_resync":
+      return "paused_resync";
+    case "no_cube":
+      return "no_cube";
+    case "low_confidence":
+      return "low_confidence";
+    default:
+      return "calibrating";
+  }
+}
+
+function defaultSurfaceMessage(state: LiveSurfaceState): string {
+  switch (state) {
+    case "no_cube":
+      return "Sin cubo: coloca el cubo con las caras U, F y R dentro del cuadrado.";
+    case "low_confidence":
+      return "Baja confianza: mantén el cubo quieto, enfocado y sin reflejos.";
+    case "paused_resync":
+      return "Seguimiento en pausa: se conserva el último estado válido. Reorienta el cubo y pulsa Resync.";
+    case "scanning":
+      return "Escaneando caras: muestra una cara completa dentro del cuadrado.";
+    default:
+      return "Seguimiento activo.";
+  }
+}
 
 /** True when this phone has a user-adjusted guide saved from a previous session. */
 function hasSavedGuide(): boolean {
@@ -296,6 +417,77 @@ function CameraGuide({
   );
 }
 
+/**
+ * Square scanner overlay used by the optional 6-face scan: one face grid centred in the
+ * frame, painted with the locked readout (never with low-confidence noise).
+ */
+function ScanSquare({
+  aspect,
+  quad,
+  cells,
+  tone,
+}: {
+  aspect: number;
+  quad: Quad;
+  cells: number[] | null;
+  tone: "scanning" | "ready" | "invalid";
+}) {
+  const h = 100 / aspect;
+  const outline = quad.map(([x, y]) => `${(x * 100).toFixed(2)},${(y * h).toFixed(2)}`).join(" ");
+  const stickers = useMemo(() => {
+    if (!cells) return [];
+    const out: { key: string; points: string; color: number }[] = [];
+    for (let r = 0; r < TRACK_N; r++) {
+      for (let c = 0; c < TRACK_N; c++) {
+        const color = cells[r * TRACK_N + c] ?? -1;
+        const corners: [number, number][] = [
+          quadPoint(quad, c / TRACK_N, r / TRACK_N),
+          quadPoint(quad, (c + 1) / TRACK_N, r / TRACK_N),
+          quadPoint(quad, (c + 1) / TRACK_N, (r + 1) / TRACK_N),
+          quadPoint(quad, c / TRACK_N, (r + 1) / TRACK_N),
+        ];
+        out.push({
+          key: `${r}-${c}`,
+          color,
+          points: corners.map(([x, y]) => `${(x * 100).toFixed(2)},${(y * h).toFixed(2)}`).join(" "),
+        });
+      }
+    }
+    return out;
+  }, [cells, quad, h]);
+  const lines = useMemo(() => {
+    const out: { x1: number; y1: number; x2: number; y2: number }[] = [];
+    for (let i = 1; i < TRACK_N; i++) {
+      const u = i / TRACK_N;
+      const a = bilinear(quad, u, 0);
+      const b = bilinear(quad, u, 1);
+      const c = bilinear(quad, 0, u);
+      const d = bilinear(quad, 1, u);
+      out.push({ x1: a[0] * 100, y1: a[1] * h, x2: b[0] * 100, y2: b[1] * h });
+      out.push({ x1: c[0] * 100, y1: c[1] * h, x2: d[0] * 100, y2: d[1] * h });
+    }
+    return out;
+  }, [quad, h]);
+  return (
+    <svg className={`camera-scan-square ${tone}`} viewBox={`0 0 100 ${h}`} preserveAspectRatio="none" aria-hidden="true">
+      <polygon className="camera-outline" points={outline} />
+      <g className="camera-stickers">
+        {stickers.map((s) => (
+          <polygon
+            key={s.key}
+            className={`camera-sticker ${s.color >= 0 && s.color <= 5 ? `c${s.color}` : "unknown"}`}
+            points={s.points}
+            fill={s.color >= 0 && s.color <= 5 ? FACE_HEX[s.color] : undefined}
+          />
+        ))}
+      </g>
+      {lines.map((l, i) => (
+        <line key={i} x1={l.x1} y1={l.y1} x2={l.x2} y2={l.y2} />
+      ))}
+    </svg>
+  );
+}
+
 /** Phone camera input. The computer supplies the active scramble through the room. */
 export function MobileCamera({ room }: { room: RoomApi }) {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -328,6 +520,26 @@ export function MobileCamera({ room }: { room: RoomApi }) {
   const scanKeyRef = useRef("");
   const flashIdRef = useRef(0);
   const flashTimerRef = useRef(0);
+
+  /* New colour/tracking pipeline (see src/lib/liveVision.ts). */
+  const liveRef = useRef<LiveCubeSession | null>(null);
+  const loopApiRef = useRef<LoopApi | null>(null);
+  const profileRef = useRef<ColorProfile>(loadColorProfile());
+  const mirrorRef = useRef<boolean>(loadMirror());
+  const camerasRef = useRef<CameraDeviceOption[]>([]);
+  const cameraIndexRef = useRef(0);
+  const selectedCamRef = useRef<string>(loadSavedCamera());
+  const lastReadoutRef = useRef<FrameReadout | null>(null);
+  const lastCellsRef = useRef<Partial<Record<FaceLetter, CellRead[]>> | null>(null);
+  const lastCubeRef = useRef<CubeScanPayload | undefined>(undefined);
+  const lastLockRef = useRef<{ lock: PresenceState; confidence: number }>({ lock: "NO_CUBE", confidence: 0 });
+  const lastDoubtfulRef = useRef(0);
+
+  const [profile, setProfile] = useState<ColorProfile>(profileRef.current);
+  const [mirror, setMirrorState] = useState<boolean>(mirrorRef.current);
+  const [cameras, setCameras] = useState<CameraDeviceOption[]>([]);
+  const [cameraIndex, setCameraIndex] = useState(0);
+  const [liveInfo, setLiveInfo] = useState<LiveInfo>(EMPTY_LIVE_INFO);
 
   const [active, setActive] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -420,11 +632,32 @@ export function MobileCamera({ room }: { room: RoomApi }) {
   }, []);
 
   const applyStatus = useCallback(
-    (state: CameraPeerState, text: string, extra?: { calibrated?: boolean; moves?: number; lastMove?: string | null; solved?: boolean; message?: string }) => {
+    (
+      state: CameraPeerState,
+      text: string,
+      extra?: {
+        calibrated?: boolean;
+        moves?: number;
+        lastMove?: string | null;
+        solved?: boolean;
+        message?: string;
+        confidence?: number;
+        lock?: PresenceState;
+        doubtful?: number;
+        cube?: CubeScanPayload;
+      },
+    ) => {
       if (extra?.calibrated !== undefined) calibratedRef.current = extra.calibrated;
       if (extra?.moves !== undefined) movesCountRef.current = extra.moves;
       if (extra && "lastMove" in extra) lastMoveRef.current = extra.lastMove || undefined;
       if (extra?.solved !== undefined) solvedRef.current = extra.solved;
+      if (extra?.confidence !== undefined) {
+        lastLockRef.current = { lock: extra.lock ?? lastLockRef.current.lock, confidence: extra.confidence };
+      } else if (extra?.lock !== undefined) {
+        lastLockRef.current = { ...lastLockRef.current, lock: extra.lock };
+      }
+      if (extra?.doubtful !== undefined) lastDoubtfulRef.current = extra.doubtful;
+      if (extra?.cube !== undefined) lastCubeRef.current = extra.cube;
       phaseRef.current = state;
       statusTextRef.current = text;
       setPhase(state);
@@ -441,9 +674,17 @@ export function MobileCamera({ room }: { room: RoomApi }) {
         tps: stats.tps,
         lastMove: lastMoveRef.current,
         solved: solvedRef.current,
-        message: extra?.message,
+        message: extra?.message ?? text,
         event: syncRef.current?.event,
         name: room.deviceName,
+        confidence: lastLockRef.current.confidence,
+        lock: lastLockRef.current.lock,
+        doubtful: lastDoubtfulRef.current,
+        profile: profileRef.current.kind,
+        mirror: mirrorRef.current,
+        cameras: camerasRef.current.length ? camerasRef.current : undefined,
+        cameraIndex: cameraIndexRef.current,
+        cube: lastCubeRef.current,
       };
       room.publishCameraStatus(payload);
     },
@@ -487,6 +728,13 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       trackerRef.current = null;
       paletteRef.current = null;
       expectedRef.current = null;
+      liveRef.current = null;
+      loopApiRef.current = null;
+      lastReadoutRef.current = null;
+      lastCellsRef.current = null;
+      lastCubeRef.current = undefined;
+      lastLockRef.current = { lock: "NO_CUBE", confidence: 0 };
+      lastDoubtfulRef.current = 0;
       activeRef.current = false;
       calibratedRef.current = false;
       solvedRef.current = false;
@@ -495,6 +743,7 @@ export function MobileCamera({ room }: { room: RoomApi }) {
       scanKeyRef.current = "";
       scanRef.current = null;
       setScan(null);
+      setLiveInfo(EMPTY_LIVE_INFO);
       setFlash(null);
       clearBox();
       resetCamStats();

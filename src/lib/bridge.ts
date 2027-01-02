@@ -1,4 +1,5 @@
 import type { EventId, MoveToken } from "../../shared/types";
+import { cleanCubePayload, type CubeScanPayload } from "./cubeScan";
 
 export type RoomRole = "source" | "viewer" | "camera";
 
@@ -18,7 +19,24 @@ export interface PresenceCounts {
   cameraName?: string;
 }
 
-export type CameraPeerState = "off" | "idle" | "calibrating" | "tracking" | "lost" | "unsupported";
+export type CameraPeerState =
+  | "off"
+  | "idle"
+  | "calibrating"
+  | "tracking"
+  | "lost"
+  | "unsupported"
+  | "no_cube"
+  | "low_confidence"
+  | "paused_resync";
+
+/** Presence lock shared with the computer (mirrors `PresenceState`). */
+export type CameraLockState = "NO_CUBE" | "LOW_CONFIDENCE" | "LOCKED";
+
+export interface CameraDeviceOption {
+  id: string;
+  label: string;
+}
 
 export interface CameraPeerStatus {
   state: CameraPeerState;
@@ -38,6 +56,83 @@ export interface CameraPeerStatus {
   message?: string;
   event?: EventId;
   name?: string;
+  /** Presence quality 0..1 and lock state (debounced). */
+  confidence?: number;
+  lock?: CameraLockState;
+  /** Number of doubtful cells in the current cube readout. */
+  doubtful?: number;
+  /** Colour profile kind ("standard" · "auto" · "custom"). */
+  profile?: string;
+  /** Preview mirror flag (presentation only). */
+  mirror?: boolean;
+  /** Cameras available on the phone + selected index. */
+  cameras?: CameraDeviceOption[];
+  cameraIndex?: number;
+  /** Authoritative / scanned cube readout, facelets and validation. */
+  cube?: CubeScanPayload;
+}
+
+/** Commands sent from the computer (`/solve`) to the phone camera. */
+export type CameraCommand =
+  | { cmd: "pause" }
+  | { cmd: "resume" }
+  | { cmd: "resync" }
+  | { cmd: "restart" }
+  | { cmd: "mirror"; on: boolean }
+  | { cmd: "camera"; index: number }
+  | { cmd: "scan"; action: "start" | "cancel" | "apply" }
+  | { cmd: "scan-target"; face: string | null }
+  | { cmd: "correct"; face: string; index: number; color: number }
+  | { cmd: "profile"; action: "auto" | "reset" };
+
+export interface CameraCommandEvent {
+  command: CameraCommand;
+  nonce: number;
+}
+
+export function cleanCameraCommand(raw: any): CameraCommand | undefined {
+  const cmd = String(raw?.cmd || "");
+  const faces = ["U", "R", "F", "D", "L", "B"];
+  switch (cmd) {
+    case "pause":
+    case "resume":
+    case "resync":
+    case "restart":
+      return { cmd };
+    case "mirror":
+      return { cmd: "mirror", on: Boolean(raw?.on) };
+    case "camera": {
+      const index = Number(raw?.index);
+      if (!Number.isFinite(index) || index < 0 || index > 15) return undefined;
+      return { cmd: "camera", index: Math.floor(index) };
+    }
+    case "scan": {
+      const action = String(raw?.action || "");
+      if (action !== "start" && action !== "cancel" && action !== "apply") return undefined;
+      return { cmd: "scan", action };
+    }
+    case "scan-target": {
+      const face = raw?.face === null || raw?.face === undefined ? null : String(raw.face);
+      if (face !== null && !faces.includes(face)) return undefined;
+      return { cmd: "scan-target", face };
+    }
+    case "correct": {
+      const face = String(raw?.face || "");
+      const index = Number(raw?.index);
+      const color = Number(raw?.color);
+      if (!faces.includes(face)) return undefined;
+      if (!Number.isFinite(index) || index < 0 || index > 63) return undefined;
+      if (!Number.isFinite(color) || color < 0 || color > 5) return undefined;
+      return { cmd: "correct", face, index: Math.floor(index), color: Math.floor(color) };
+    }
+    case "profile": {
+      const action = String(raw?.action || "");
+      if (action !== "auto" && action !== "reset") return undefined;
+      return { cmd: "profile", action };
+    }
+    default:
+      return undefined;
+  }
 }
 
 export interface TransportInfo {
@@ -59,6 +154,7 @@ export interface RoomHandlers {
   onCameraStatus?: (status: CameraPeerStatus) => void;
   onCameraFrame?: (dataUrl: string, ts?: number) => void;
   onCameraWatch?: (on: boolean) => void;
+  onCameraCommand?: (command: CameraCommand) => void;
   onSerial?: (info: { status: string; path?: string; baud?: number }) => void;
 }
 
@@ -140,11 +236,44 @@ function cleanState(raw: any): RoomStatePayload {
   };
 }
 
-function cleanCameraStatus(raw: any, fallbackName?: string): CameraPeerStatus {
+const CAMERA_STATES: CameraPeerState[] = [
+  "off",
+  "idle",
+  "calibrating",
+  "tracking",
+  "lost",
+  "unsupported",
+  "no_cube",
+  "low_confidence",
+  "paused_resync",
+];
+const CAMERA_LOCKS: CameraLockState[] = ["NO_CUBE", "LOW_CONFIDENCE", "LOCKED"];
+
+function unitNumber(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : undefined;
+}
+
+function cleanCameras(raw: unknown): CameraDeviceOption[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: CameraDeviceOption[] = [];
+  for (const item of raw.slice(0, 12)) {
+    if (!item || typeof item !== "object") continue;
+    const id = typeof item.id === "string" ? item.id.slice(0, 200) : "";
+    const label = typeof item.label === "string" && item.label ? item.label.slice(0, 60) : "Cámara";
+    out.push({ id, label });
+  }
+  return out.slice(0, 12);
+}
+
+export function cleanCameraStatus(raw: any, fallbackName?: string): CameraPeerStatus {
   const rawState = String(raw?.state || "idle");
-  const state: CameraPeerState = (["off", "idle", "calibrating", "tracking", "lost", "unsupported"] as const).includes(rawState as any)
-    ? (rawState as CameraPeerState)
-    : "idle";
+  const state: CameraPeerState = CAMERA_STATES.includes(rawState as CameraPeerState) ? (rawState as CameraPeerState) : "idle";
+  const confidence = unitNumber(raw?.confidence);
+  const lock = CAMERA_LOCKS.includes(raw?.lock as CameraLockState) ? (raw.lock as CameraLockState) : undefined;
+  const doubtfulRaw = Number(raw?.doubtful);
+  const cameraIndexRaw = Number(raw?.cameraIndex);
   return {
     state,
     active: Boolean(raw?.active),
@@ -159,6 +288,14 @@ function cleanCameraStatus(raw: any, fallbackName?: string): CameraPeerStatus {
     message: typeof raw?.message === "string" && raw.message ? raw.message : undefined,
     event: raw?.event as EventId | undefined,
     name: (typeof raw?.name === "string" && raw.name) || fallbackName,
+    confidence,
+    lock,
+    doubtful: Number.isFinite(doubtfulRaw) ? Math.max(0, Math.min(200, Math.round(doubtfulRaw))) : undefined,
+    profile: typeof raw?.profile === "string" && raw.profile ? raw.profile.slice(0, 40) : undefined,
+    mirror: raw?.mirror === undefined ? undefined : Boolean(raw.mirror),
+    cameras: cleanCameras(raw?.cameras),
+    cameraIndex: Number.isFinite(cameraIndexRaw) && cameraIndexRaw >= 0 ? Math.min(15, Math.floor(cameraIndexRaw)) : undefined,
+    cube: cleanCubePayload(raw?.cube),
   };
 }
 
@@ -358,6 +495,13 @@ export class RoomClient {
           this.publishTo("source", { type: "camera-status", ...this.cameraStatus });
         }
         break;
+      case "camera-cmd": {
+        if (msg.to && msg.to !== this.role) break;
+        if (this.role !== "camera") break;
+        const command = cleanCameraCommand(msg);
+        if (command) this.handlers.onCameraCommand?.(command);
+        break;
+      }
       case "serial":
         this.handlers.onSerial?.(msg);
         break;
@@ -621,6 +765,12 @@ export class RoomClient {
           this.publishTo("source", { type: "camera-status", ...this.cameraStatus });
         }
         break;
+      case "camera-cmd": {
+        if (this.role !== "camera" || msg.role !== "source") break;
+        const command = cleanCameraCommand(msg);
+        if (command) this.handlers.onCameraCommand?.(command);
+        break;
+      }
       case "bye":
         if (typeof msg.from === "string") {
           this.peers.delete(msg.from);
@@ -722,6 +872,11 @@ export class RoomClient {
 
   publishCameraMove(move: string, t: number) {
     this.publishTo("source", { type: "move", move, t });
+  }
+
+  /** Source → camera control command (pause, resync, mirror, camera switch, scan, fix…). */
+  publishCameraCommand(command: CameraCommand) {
+    this.publishTo("camera", { type: "camera-cmd", ...command });
   }
 
   setCameraWatch(on: boolean) {
